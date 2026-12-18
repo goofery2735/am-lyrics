@@ -2,11 +2,13 @@
 // @id              amlyrics-loader
 // @name            Apple Music lyrics swap (loader)
 // @description     Better lyrics inside Apple Music for Windows: loads %PUBLIC%\AMLyrics\amlyrics.dll (installed by am-lyrics SETUP.bat) and reloads it when it changes
-// @version         1.2
-// @author          am-lyrics
+// @version         1.3
+// @author          goofery2735
+// @github          https://github.com/goofery2735
 // @include         AppleMusic.exe
 // @homepage        https://github.com/goofery2735/am-lyrics
 // @license         MIT
+// @compilerOptions -ladvapi32
 // ==/WindhawkMod==
 
 // The real work lives in amlyrics.dll, which is built outside Windhawk. This stub only
@@ -14,6 +16,8 @@
 // and swaps in a new build when the file on disk changes. No restart of Apple Music.
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <cwchar>
 #include <string>
@@ -38,6 +42,28 @@ using StopFn = BOOL(__cdecl*)();
 HANDLE g_thread = nullptr;
 HANDLE g_quit = nullptr;
 HMODULE g_module = nullptr;
+
+// The folder is in %PUBLIC%, which every account on the PC can see. Load only a mod that
+// belongs to this account (or to administrators or Windows, which an ordinary account
+// cannot change), so nobody else on the PC can put their code into this Apple Music.
+bool OwnedSafely(const wchar_t* path) {
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr,
+                              &descriptor) != ERROR_SUCCESS)
+        return false;
+    bool ok = IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid);
+    HANDLE token = nullptr;
+    if (!ok && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        alignas(TOKEN_USER) BYTE buffer[256];
+        DWORD length = 0;
+        if (GetTokenInformation(token, TokenUser, buffer, sizeof buffer, &length))
+            ok = EqualSid(owner, reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid);
+        CloseHandle(token);
+    }
+    LocalFree(descriptor);
+    return ok;
+}
 
 bool ReadStamp(FILETIME& stamp, ULONGLONG& size) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -70,8 +96,13 @@ void CleanRunFolder() {
     FindClose(search);
 }
 
-// Returns false when the new build could not be loaded, so the watcher tries again.
+// Returns false only when the copy failed (often a passing lock), so the watcher tries again.
+// A build that cannot load at all (wrong owner, wrong kind of PC) waits for a new file.
 bool LoadCurrent(unsigned generation) {
+    if (!OwnedSafely(kFolder) || !OwnedSafely(kSource)) {
+        Wh_Log(L"not loading: %s or the mod in it belongs to another account; run SETUP.bat", kFolder);
+        return true;
+    }
     CreateDirectoryW((std::wstring(kFolder) + L"\\run").c_str(), nullptr);
     CleanRunFolder();
     // The tick count keeps the name new even if the mod restarts while an old copy of the
@@ -87,7 +118,7 @@ bool LoadCurrent(unsigned generation) {
     if (!g_module) {
         Wh_Log(L"LoadLibrary failed: %u", GetLastError());
         DeleteFileW(copy.c_str());
-        return false;
+        return true;
     }
     auto start = reinterpret_cast<StartFn>(GetProcAddress(g_module, "AmlStart"));
     if (start) start();
@@ -118,7 +149,7 @@ DWORD WINAPI Watch(void*) {
         }
         Unload();
         stableTicks = 0;
-        if (!LoadCurrent(++generation)) continue;  // retried two ticks from now
+        if (!LoadCurrent(++generation)) continue;  // copy failed: retried two ticks from now
         loaded = stamp;
         haveLoaded = true;
     }

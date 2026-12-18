@@ -471,11 +471,17 @@ void OnPageMessage(const winrt::weak_ref<Xaml::Controls::WebView2>& weakView, co
         if (g_fileWake) SetEvent(g_fileWake);
     } else if (type == L"log") {
         // At most 60 page lines a minute, whatever the page does: this runs on Apple's UI thread.
+        static std::mutex rateLock;
         static double windowStart = 0;
         static int lines = 0;
-        double now = NowMs();
-        if (now - windowStart > 60000) windowStart = now, lines = 0;
-        if (++lines <= 60) Log(L"page " + std::wstring(message.GetNamedString(L"text", L"")).substr(0, 600));
+        bool allowed;
+        {
+            std::lock_guard lock(rateLock);
+            double now = NowMs();
+            if (now - windowStart > 60000) windowStart = now, lines = 0;
+            allowed = ++lines <= 60;
+        }
+        if (allowed) Log(L"page " + std::wstring(message.GetNamedString(L"text", L"")).substr(0, 600));
     }
 }
 
@@ -616,9 +622,17 @@ void HideApple(Slot& slot, const Xaml::Controls::Grid& host) {
     if (apple.IsHitTestVisible()) apple.IsHitTestVisible(false);
 }
 
+std::atomic<bool> g_warnedNoApple{false};
+
 bool Cover(WindowCtx& ctx, const Xaml::FrameworkElement& lyricsView) {
     auto host = HostOf(lyricsView);
     if (!host) return false;
+    // Only where Apple's own lyrics control is there to hide. If an Apple Music update renames
+    // it, Apple's lyrics stay as they are instead of showing under ours.
+    if (!FindNamed(host, L"RootControl")) {
+        if (!g_warnedNoApple.exchange(true)) Log(ctx.name + L": Apple's lyrics control (RootControl) not found, leaving Apple's lyrics alone");
+        return false;
+    }
     // A web view left behind by an earlier build of this DLL, or one that fell out of a slot.
     for (int i = static_cast<int>(host.Children().Size()) - 1; i >= 0; --i) {
         auto child = host.Children().GetAt(i).try_as<Xaml::FrameworkElement>();
@@ -1024,9 +1038,10 @@ std::wstring ReadText(const std::wstring& path, size_t cap = 4 * 1024 * 1024) {
     return text;
 }
 
-// "Apple Music Labs" (a separate project) can play Apple Music faster or slower from a DLL in
-// its AMPLibraryAgent helper. Windows still reports normal speed, so the speed Labs saved is
-// read here, the way the host's PlaybackRate.cs does. Without Labs the rate stays as reported.
+// "Apple Music Labs" (a separate, private project) can play Apple Music faster or slower from
+// a DLL in its AMPLibraryAgent helper. Windows still reports normal speed, so the speed Labs
+// saved is read here. Off unless labs-speed.flag exists in the AMLyrics folder: nobody else
+// needs the process scan. Without it the rate stays as Windows reports it.
 struct LabsRate {
     std::wstring modePath;
     HANDLE owner = nullptr;  // the helper process Labs was found in; while it lives, so does the answer
@@ -1090,7 +1105,7 @@ struct LabsRate {
         if (owner && WaitForSingleObject(owner, 0) == WAIT_OBJECT_0) Forget();
         if (modePath.empty() && now >= nextScan) {
             nextScan = now + 10000;
-            Scan();
+            if (GetFileAttributesW((std::wstring(kFolder) + L"\\labs-speed.flag").c_str()) != INVALID_FILE_ATTRIBUTES) Scan();
         }
         if (modePath.empty()) return reported;
         WIN32_FILE_ATTRIBUTE_DATA data{};

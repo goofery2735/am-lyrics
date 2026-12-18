@@ -1,4 +1,5 @@
-# am-lyrics setup: puts the lyrics mod where Apple Music's Windhawk loader looks for it.
+# am-lyrics setup: builds the mod from this folder's source with Windhawk's own compiler and
+# puts it where the Windhawk part (loader\amlyrics-loader.wh.cpp) loads it from.
 # Run it through SETUP.bat. Running it again updates an existing install.
 # -Quiet skips the last step (clipboard and opening Windhawk), for updates and testing.
 param([switch]$Quiet)
@@ -6,38 +7,86 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Say($text, $color = 'Gray') { Write-Host $text -ForegroundColor $color }
+function Stop-Setup($text) { Say $text 'Yellow'; exit 1 }
 
 Say ''
 Say 'am-lyrics setup' 'Cyan'
 Say ''
 
-# 1. What it needs: Apple Music (from the Microsoft Store) and Windhawk.
-$apple = Get-AppxPackage -Name 'AppleInc.AppleMusicWin' -ErrorAction SilentlyContinue
+# 1. What it needs: Apple Music from the Microsoft Store (the usual x64 version) and Windhawk.
+$apple = Get-AppxPackage -Name 'AppleInc.AppleMusicWin' -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $apple) {
-    Say 'Apple Music is not installed. Get it from the Microsoft Store first, then run SETUP.bat again.' 'Yellow'
     Start-Process 'ms-windows-store://pdp/?ProductId=9PFHDD62MXS1'
-    exit 1
+    Stop-Setup 'Apple Music is not installed. The Microsoft Store is opening: install it, then run SETUP.bat again.'
 }
-$windhawk = @("$env:ProgramFiles\Windhawk\windhawk.exe", "${env:ProgramFiles(x86)}\Windhawk\windhawk.exe") |
-    Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-if (-not $windhawk) {
-    Say 'Windhawk is not installed. Its website is opening: install it, then run SETUP.bat again.' 'Yellow'
-    Start-Process 'https://windhawk.net/'
-    exit 1
+if ("$($apple.Architecture)" -ne 'X64') {
+    Stop-Setup "This Apple Music is the $($apple.Architecture) version. am-lyrics only works with the usual x64 version for now."
 }
 
-# 2. The mod's folder: %PUBLIC%\AMLyrics. Apple Music can read it, and it is locked so that
-# only you, Windows itself and administrators can change what Apple Music loads from it.
+function Find-Windhawk {
+    $places = @()
+    foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        Get-ItemProperty $key -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like 'Windhawk*' -and $_.InstallLocation } |
+            ForEach-Object { $places += $_.InstallLocation }
+    }
+    $places += "$env:ProgramFiles\Windhawk"
+    Get-Process windhawk -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Path) { $places += (Split-Path -Parent $_.Path) }
+    }
+    foreach ($place in $places) {
+        if ($place -and (Test-Path (Join-Path $place 'windhawk.exe'))) { return $place.TrimEnd('\') }
+    }
+    return $null
+}
+$windhawk = Find-Windhawk
+if (-not $windhawk) {
+    Start-Process 'https://windhawk.net/'
+    Stop-Setup 'Windhawk was not found. Its website is opening: install it, then run SETUP.bat again. (A portable Windhawk works too if it is running.)'
+}
+$compiler = Join-Path $windhawk 'Compiler\bin\clang++.exe'
+if (-not (Test-Path $compiler)) { Stop-Setup "Windhawk's compiler is missing ($compiler). Update or reinstall Windhawk, then run SETUP.bat again." }
+
+# 2. Build the mod from the source in src\, so what runs inside Apple Music is exactly the
+# code in this folder. Takes about half a minute.
+Say 'Building the mod (about 30 seconds)...'
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ("am-lyrics-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force $work | Out-Null
+$built = Join-Path $work 'amlyrics.dll'
+$arguments = @('-target', 'x86_64-w64-mingw32', '-std=c++23', '-O2', '-shared', '-static',
+    '-DUNICODE', '-D_UNICODE', '-DWINVER=0x0A00', '-D_WIN32_WINNT=0x0A00', '-DNTDDI_VERSION=0x0A000008',
+    '-Wno-deprecated-declarations', '-o', $built, (Join-Path $here 'src\amlyrics.cpp'),
+    '-lole32', '-loleaut32', '-lruntimeobject', '-lwindowsapp', '-luser32', '-lkernel32')
+$ErrorActionPreference = 'Continue'
+$output = & $compiler @arguments 2>&1
+$exit = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($exit -ne 0 -or -not (Test-Path $built)) {
+    $output | Select-Object -Last 15 | ForEach-Object { Say "  $_" 'DarkGray' }
+    Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+    Stop-Setup 'Building the mod failed (see above). Updating Windhawk usually fixes this.'
+}
+Say 'Mod built.' 'Green'
+
+# 3. The mod's folder: %PUBLIC%\AMLyrics, a place Apple Music can read. It is made yours and
+# locked so only you, Windows itself and administrators can change it; the Windhawk part
+# refuses to load anything from it that belongs to another account.
 $public = if ($env:PUBLIC) { $env:PUBLIC } else { 'C:\Users\Public' }
 $folder = Join-Path $public 'AMLyrics'
 New-Item -ItemType Directory -Force $folder | Out-Null
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+& icacls $folder /setowner "*$me" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Stop-Setup "$folder belongs to another account on this PC. Ask them (or an administrator) to delete it, then run SETUP.bat again."
+}
 & icacls $folder /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Could not set who may change $folder (icacls exit code $LASTEXITCODE)." }
+if ($LASTEXITCODE -ne 0) { Stop-Setup "Could not lock $folder (icacls exit code $LASTEXITCODE)." }
 Say "Folder ready: $folder" 'Green'
 
-# 3. The lyrics page. Copied in beside the old one, then swapped in, so Apple Music never
-# sees half a page.
+# 4. The lyrics page. Copied in beside the old one, then swapped in, so Apple Music never
+# sees half a page. If the swap fails, the old page is put back.
 $stamp = Get-Date -Format 'yyyyMMddHHmmss'
 $newPage = Join-Path $folder 'page.new'
 $oldPage = Join-Path $folder 'page.old'
@@ -47,29 +96,35 @@ Copy-Item -Recurse (Join-Path $here 'page') $newPage
 $index = Join-Path $newPage 'index.html'
 $html = [System.IO.File]::ReadAllText($index).Replace('__V__', $stamp)
 [System.IO.File]::WriteAllText($index, $html, (New-Object System.Text.UTF8Encoding $false))
-if (Test-Path $livePage) { Rename-Item $livePage 'page.old' }
-Rename-Item $newPage 'page'
-if (Test-Path $oldPage) { Remove-Item -Recurse -Force $oldPage -ErrorAction SilentlyContinue }
+$hadPage = Test-Path $livePage
+try {
+    if ($hadPage) { Rename-Item $livePage 'page.old' }
+    Rename-Item $newPage 'page'
+} catch {
+    if ($hadPage -and -not (Test-Path $livePage) -and (Test-Path $oldPage)) { Rename-Item $oldPage 'page' }
+    Stop-Setup "Could not swap in the new lyrics page ($($_.Exception.Message)). Close any window showing $folder and run SETUP.bat again."
+}
+Remove-Item -Recurse -Force $oldPage -ErrorAction SilentlyContinue
 Say 'Lyrics page installed.' 'Green'
 
-# 4. The mod itself. Same trick: copy, then rename. A running Apple Music swaps it in by itself.
-$dll = Join-Path $here 'dist\amlyrics.dll'
-if (-not (Test-Path $dll)) { throw "dist\amlyrics.dll is missing from the download." }
-Copy-Item $dll (Join-Path $folder 'amlyrics.dll.tmp') -Force
+# 5. The mod itself. Copy, then rename: a running Apple Music swaps it in by itself.
+Copy-Item $built (Join-Path $folder 'amlyrics.dll.tmp') -Force
 Move-Item -Force (Join-Path $folder 'amlyrics.dll.tmp') (Join-Path $folder 'amlyrics.dll')
+Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 Say 'Mod installed.' 'Green'
 
-# 5. The Windhawk part, which Windhawk only lets you add yourself.
+# 6. The Windhawk part, which Windhawk only lets you add yourself.
 if ($Quiet) { Say 'Done.' 'Green'; exit 0 }
 $loader = Join-Path $here 'loader\amlyrics-loader.wh.cpp'
 Get-Content -Raw $loader | Set-Clipboard
 Say ''
-Say 'Last step, once only (skip it if you did it before):' 'Cyan'
+Say 'Last step (skip it if you already did it with the same version of the Windhawk part):' 'Cyan'
 Say '  1. Windhawk is opening. Click "Create a New Mod".'
+Say '     (Updating? Click "Edit" on the existing "Apple Music lyrics swap" mod instead.)'
 Say '  2. In the editor, select everything (Ctrl+A) and paste (Ctrl+V).'
 Say '     The mod code is already copied for you.'
 Say '  3. Click "Compile Mod", then "Exit Editing Mode".'
 Say '  4. Open Apple Music, play a song and open its lyrics.'
 Say ''
 Say "If the clipboard got overwritten, the code is in: $loader"
-Start-Process $windhawk
+Start-Process (Join-Path $windhawk 'windhawk.exe')
