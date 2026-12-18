@@ -21,7 +21,7 @@ It runs inside Apple Music through [Windhawk](https://windhawk.net/), a free too
 
 You need Windows 10 or 11 on a normal (x64) PC, Apple Music from the Microsoft Store, and Windhawk. ARM PCs (Snapdragon) are not supported yet.
 
-1. Download this project: the green **Code** button, then **Download ZIP**. Unzip it anywhere.
+1. [**Download am-lyrics.zip**](https://github.com/goofery2735/am-lyrics/releases/latest/download/am-lyrics.zip) and unzip it anywhere.
 2. Double-click **SETUP.bat**. It builds the mod from the source code in this folder with Windhawk's own compiler (about 30 seconds, so nothing ready-made has to be trusted), installs it and opens Windhawk. If Apple Music or Windhawk is missing, it opens the page to get it, and you run SETUP.bat again afterwards.
 3. In Windhawk, one time only:
    1. Click **Create a New Mod**.
@@ -29,7 +29,7 @@ You need Windows 10 or 11 on a normal (x64) PC, Apple Music from the Microsoft S
    3. Click **Compile Mod**, then **Exit Editing Mode**.
 4. Open Apple Music, play a song and open the lyrics.
 
-To update, download the new version and run SETUP.bat again. Apple Music picks up the update by itself within a few seconds, with no restart. Step 3 is only needed again when the Windhawk part's version changed (the `@version` line at the top of `loader/amlyrics-loader.wh.cpp`, now 1.3): then click **Edit** on the mod in Windhawk instead of creating a new one, paste, and compile.
+To update, download the zip again and run SETUP.bat again. Apple Music picks up the update by itself within a few seconds, with no restart. Step 3 is only needed again when the Windhawk part's version changed (the `@version` line at the top of `loader/amlyrics-loader.wh.cpp`, now 1.3): then click **Edit** on the mod in Windhawk instead of creating a new one, paste, and compile.
 
 To remove it, open Windhawk and delete the mod (Apple's own lyrics come back). Then delete the folder `C:\Users\Public\AMLyrics`, and the mod's web cache in `%LOCALAPPDATA%\Packages\AppleInc.AppleMusicWin_nzyj5cx40ttqa\LocalCache\Local\AMLyrics`.
 
