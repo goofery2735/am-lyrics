@@ -1,0 +1,979 @@
+// The mod's own lyrics lookup, run in the page so the mod needs no PC host. A port of the
+// Remote host's Lyrics.cs: Apple Music's own saved lyric files (read through the DLL), then
+// lrc.red and LyricsPlus (Apple's word-timed lyrics) and LRCLIB (line by line).
+// Shared logic: a fix here belongs in host/AppleMusicRemote/Lyrics.cs too, and the other way
+// round (see ../NOTE-lyrics-sync.md). Left out on purpose: the host's Apple Music web
+// lookup with keys pasted in its tray (the mod sits in Apple's lyrics view, so Apple's own
+// saved file for the song is there anyway).
+"use strict";
+
+window.AmlLyricsFetch = (() => {
+  const TIMING = { WORD: "word", LINE: "line", PLAIN: "plain", NONE: "none" };
+  const TT = "http://www.w3.org/ns/ttml";
+  const TTM = "http://www.w3.org/ns/ttml#metadata";
+  const XMLNS = "http://www.w3.org/XML/1998/namespace";
+
+  let log = () => {};
+  let notifyChanged = () => {};
+  // Set by standalone.js: appleFiles() -> [{ path, written (ms), id, length (s) }],
+  // appleFile(path) -> the file's text or null.
+  let bridge = null;
+
+  // ------------------------------------------------------------------ text
+
+  const isWs = (c) => /\s/u.test(c);
+  const isLetterOrDigit = (c) => /[\p{L}\p{Nd}]/u.test(c);
+  const isHangul = (c) => c >= "가" && c <= "힣";
+
+  function norm(text) {
+    let out = "";
+    for (const c of String(text ?? "").normalize("NFKC").toLowerCase()) if (isLetterOrDigit(c)) out += c;
+    return out;
+  }
+
+  // "Song (feat. Someone) [Remastered]" -> "Song": other catalogues word these extras differently.
+  function baseTitle(title) {
+    let s = title.replace(/\s*[([][^)\]]*(feat|ft\.|with |remaster|version|edit|explicit|clean|bonus|deluxe)[^)\]]*[)\]]/gi, "");
+    s = s.replace(/\s+[([]?(feat\.?|ft\.)\s.*$/i, "");
+    return s.trim().length > 0 ? s.trim() : title;
+  }
+
+  // Windows reports some songs as "Artist — Album" with no album of its own.
+  function splitAlbum(artist, album) {
+    const at = artist.indexOf(" — ");
+    if (at < 0) return [artist, album];
+    return [artist.slice(0, at), album && album.trim() ? album : artist.slice(at + 3)];
+  }
+
+  function albumBase(album) {
+    for (const suffix of [" - Single", " - EP"])
+      if (album.toLowerCase().endsWith(suffix.toLowerCase())) album = album.slice(0, -suffix.length);
+    return album;
+  }
+
+  function firstArtist(artist) {
+    let text = artist || "";
+    for (const separator of [" & ", ", ", " feat", " x ", " X ", " and "]) {
+      const at = text.toLowerCase().indexOf(separator.toLowerCase());
+      if (at > 0) text = text.slice(0, at);
+    }
+    return text.trim();
+  }
+
+  const isLatinTitle = (title) => ![...title].some((c) => /\p{L}/u.test(c) && c.codePointAt(0) > 0x24f);
+
+  function titleMatches(want, got) {
+    const a = norm(want), b = norm(got);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const c = norm(baseTitle(want)), d = norm(baseTitle(got));
+    return c.length > 0 && c === d;
+  }
+
+  function artistMatches(want, got) {
+    const a = norm(want), b = norm(got);
+    if (!a || !b) return true;
+    if (a.includes(b) || b.includes(a)) return true;
+    const first = norm(firstArtist(want));
+    return first.length > 1 && b.includes(first);
+  }
+
+  // A different cut of the same song (live, acoustic, extended) has different timing.
+  const durationMatches = (want, got) => want <= 0 || got <= 0 || Math.abs(want - got) <= 3.5;
+  const albumKey = (album) => norm(albumBase(album));
+  function albumMatches(want, got) {
+    const a = albumKey(want), b = albumKey(got);
+    return a.length > 0 && b.length > 0 && (a === b || a.includes(b) || b.includes(a));
+  }
+
+  // ------------------------------------------------------------------ TTML (Apple's format)
+
+  function parseTime(raw) {
+    if (raw == null || !String(raw).trim()) return NaN;
+    const text = String(raw).trim().replace(/s+$/, "");
+    let total = 0;
+    for (const part of text.split(":")) {
+      if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(part)) return NaN;
+      const value = Number(part);
+      if (!Number.isFinite(value)) return NaN;
+      total = total * 60 + value;
+    }
+    return total;
+  }
+
+  const role = (e) => e.getAttributeNS(TTM, "role") || "";
+  const skipped = (e) => role(e) === "x-translation" || role(e) === "x-roman";
+  const isTt = (node, name) => node.nodeType === 1 && node.namespaceURI === TT && node.localName === name;
+  const isText = (node) => node.nodeType === 3 || node.nodeType === 4;
+  const squash = (text) => text.replace(/\s+/gu, " ").trim();
+
+  function visibleText(p) {
+    let out = "";
+    const walk = (node) => {
+      if (isText(node)) out += node.nodeValue;
+      else if (node.nodeType === 1) {
+        if (skipped(node) || role(node) === "x-bg") return;
+        if (isTt(node, "br")) { out += " "; return; }
+        for (const child of node.childNodes) walk(child);
+      }
+    };
+    for (const node of p.childNodes) walk(node);
+    return out;
+  }
+
+  // Pieces with no white space between them are syllables of one word: j marks the join.
+  function collectWords(parent, main, bg, inBg) {
+    for (const node of parent.childNodes) {
+      if (isText(node)) {
+        // White space between two timed pieces means a new word starts.
+        const list = inBg ? bg : main;
+        const value = node.nodeValue;
+        if (list.length > 0 && value.length > 0 && isWs(value[0])) delete list[list.length - 1].j;
+        else if (list.length > 0 && value.trim().length > 0) {
+          // Loose text between spans (rare): keep it with the previous piece.
+          list[list.length - 1].x += value.trimEnd();
+          if (isWs(value[value.length - 1])) delete list[list.length - 1].j;
+        }
+        continue;
+      }
+      if (!isTt(node, "span") || skipped(node)) continue;
+      const childBg = inBg || role(node) === "x-bg";
+      const begin = parseTime(node.getAttribute("begin"));
+      const hasTimedChildren = [...node.children].some((c) => isTt(c, "span") && c.hasAttribute("begin"));
+      if (hasTimedChildren || Number.isNaN(begin)) {
+        const list = childBg ? bg : main;
+        // A container ends the word before it.
+        if (list.length > 0) delete list[list.length - 1].j;
+        collectWords(node, main, bg, childBg);
+        if (list.length > 0) delete list[list.length - 1].j;
+        continue;
+      }
+      const value = node.textContent;
+      if (value.trim().length === 0) continue;
+      const end = parseTime(node.getAttribute("end"));
+      const word = { t: begin, e: Number.isNaN(end) ? begin + 0.3 : Math.max(end, begin), x: value.trim() };
+      // Assume joined until white space proves otherwise.
+      if (!isWs(value[value.length - 1])) word.j = true;
+      (childBg ? bg : main).push(word);
+    }
+    if (!inBg && main.length > 0) delete main[main.length - 1].j;
+    if (bg.length > 0) delete bg[bg.length - 1].j;
+  }
+
+  function join(words) {
+    let out = "";
+    for (const word of words) out += word.x + (word.j === true ? "" : " ");
+    return out.trim();
+  }
+
+  // Apple writes background vocals as "(ooh, yeah)"; the small type already says that.
+  function trimBrackets(words) {
+    if (!words.length) return;
+    if (words[0].x.startsWith("(")) words[0].x = words[0].x.slice(1);
+    const last = words[words.length - 1];
+    if (last.x.endsWith(")")) last.x = last.x.slice(0, -1);
+    for (let i = words.length - 1; i >= 0; i--) if (!words[i].x) words.splice(i, 1);
+  }
+
+  function parseTtml(ttml) {
+    if (!ttml) return null;
+    const doc = new DOMParser().parseFromString(ttml, "application/xml");
+    if (doc.getElementsByTagName("parsererror").length || !doc.documentElement) {
+      log("lyrics: TTML lyrics parse failed");
+      return null;
+    }
+    const all = [...doc.getElementsByTagName("*")];
+
+    // Which singer goes on which side: the first person heard is on the left and a
+    // second person is on the right. Groups ("everyone") stay on the left.
+    const persons = new Set();
+    for (const agent of doc.getElementsByTagNameNS(TTM, "agent")) {
+      if (agent.hasAttributeNS(XMLNS, "id") && (agent.getAttribute("type") ?? "person") === "person")
+        persons.add(agent.getAttributeNS(XMLNS, "id"));
+    }
+    const sides = new Map();
+
+    // Apple ships a Latin-letter version of Japanese, Chinese and Korean lines in the
+    // file's header, keyed by line.
+    const roman = new Map();
+    const lang = (e) => e.getAttributeNS(XMLNS, "lang") || "";
+    const latin = all.filter((e) => e.localName === "transliteration" && lang(e).toLowerCase().includes("-latn"))
+      .sort((a, b) => (lang(a).toLowerCase().includes("jyutping") ? 1 : 0) - (lang(b).toLowerCase().includes("jyutping") ? 1 : 0))[0];
+    if (latin) {
+      for (const text of latin.children) {
+        if (text.localName !== "text" || !text.hasAttribute("for")) continue;
+        const romanMain = [], romanBg = [];
+        collectWords(text, romanMain, romanBg, false);
+        if (romanMain.length) {
+          roman.set(text.getAttribute("for"), { t: romanMain[0].t, e: romanMain[romanMain.length - 1].e, text: join(romanMain), words: romanMain });
+        } else {
+          const flat = squash(visibleText(text));
+          if (flat) roman.set(text.getAttribute("for"), { t: 0, e: 0, text: flat });
+        }
+      }
+    }
+
+    const dto = { timing: TIMING.NONE, duet: false, local: false, lines: [] };
+    let anyWords = false, anyTimed = false;
+    const plain = [];
+    for (const p of doc.getElementsByTagNameNS(TT, "p")) {
+      const begin = parseTime(p.getAttribute("begin"));
+      const end = parseTime(p.getAttribute("end"));
+      if (Number.isNaN(begin)) {
+        const text = squash(visibleText(p));
+        if (text) plain.push(text);
+        continue;
+      }
+      anyTimed = true;
+      const line = { t: begin, e: Number.isNaN(end) ? begin : end, text: "" };
+      let agentId = p.hasAttributeNS(TTM, "agent") ? p.getAttributeNS(TTM, "agent") : null;
+      for (let up = p.parentElement; agentId === null && up; up = up.parentElement)
+        if (up.hasAttributeNS(TTM, "agent")) agentId = up.getAttributeNS(TTM, "agent");
+      if (agentId !== null && persons.has(agentId)) {
+        let side = sides.get(agentId);
+        if (side === undefined) { side = sides.size % 2; sides.set(agentId, side); }
+        if (side === 1) line.side = 1;
+      }
+      const main = [], bg = [];
+      collectWords(p, main, bg, false);
+      if (main.length) {
+        anyWords = true;
+        line.words = main;
+        line.text = join(main);
+      } else {
+        line.text = squash(visibleText(p));
+      }
+      if (bg.length) {
+        trimBrackets(bg);
+        if (bg.length) line.bg = { t: bg[0].t, e: bg[bg.length - 1].e, text: join(bg), words: bg };
+      }
+      if (!line.text && !line.bg) continue;
+      const key = [...p.attributes].find((a) => a.localName === "key")?.value;
+      // A line that is already in Latin letters needs no second copy.
+      const rom = key !== undefined ? roman.get(key) : undefined;
+      if (rom && norm(rom.text) !== norm(line.text)) line.rom = rom;
+      dto.lines.push(line);
+    }
+
+    if (!anyTimed) {
+      if (!plain.length) return null;
+      dto.timing = TIMING.PLAIN;
+      dto.lines = plain.map((text) => ({ t: 0, e: 0, text }));
+    } else {
+      dto.lines.sort((a, b) => a.t - b.t);
+      dto.timing = anyWords ? TIMING.WORD : TIMING.LINE;
+      dto.duet = sides.size > 1 && dto.lines.some((l) => l.side === 1) && dto.lines.some((l) => l.side !== 1);
+      if (!dto.duet) for (const l of dto.lines) delete l.side;
+    }
+    const writers = [...new Set(all.filter((e) => e.localName === "songwriter").map((e) => e.textContent.trim()).filter(Boolean))];
+    if (writers.length) dto.writers = writers;
+    return dto.lines.length ? dto : null;
+  }
+
+  // Some lyric files write their line breaks as the two characters "\n" (as words of
+  // their own, or inside a line's text), which squashed a whole verse into one line.
+  // Split those into real lines.
+  const isLiteralBreak = (s) => ["\\n", "/n", "\\r\\n"].includes(s.trim());
+
+  function packStragglers(words) {
+    // Walk back from the end: a short word lasting several seconds is placed just
+    // before the word after it, keeping at most 0.5 s of its length.
+    for (let i = words.length - 2; i >= 0; i--) {
+      const w = words[i], next = words[i + 1];
+      if (w.x.length > 6 || (w.e - w.t <= 2.5 && next.t - w.e <= 2.5)) continue;
+      w.e = next.t;
+      w.t = next.t - 0.5;
+    }
+  }
+
+  function fixLiteralBreaks(dto) {
+    if (!dto.lines.some((l) => l.text.includes("\\n") || (l.words || []).some((w) => isLiteralBreak(w.x)))) return dto;
+    const lines = [];
+    for (const line of dto.lines) {
+      if (line.words?.length) {
+        let piece = [];
+        const flush = () => {
+          if (!piece.length) return;
+          delete piece[piece.length - 1].j;
+          packStragglers(piece);
+          const out = { t: piece[0].t, e: piece[piece.length - 1].e, text: join(piece), words: piece };
+          if (line.side !== undefined) out.side = line.side;
+          lines.push(out);
+          piece = [];
+        };
+        for (const w of line.words) {
+          if (isLiteralBreak(w.x)) { flush(); continue; }
+          piece.push(w);
+        }
+        flush();
+        if (lines.length && line.bg) lines[lines.length - 1].bg = line.bg;
+      } else if (line.text.includes("\\n")) {
+        const parts = line.text.split("\\n").map((p) => p.trim()).filter(Boolean);
+        if (!parts.length) continue;
+        const total = parts.reduce((sum, p) => sum + p.length, 0);
+        const span = Math.max(0, line.e - line.t);
+        let at = line.t;
+        for (const p of parts) {
+          const length = span * p.length / Math.max(1, total);
+          const out = { t: at, e: at + length, text: p };
+          if (line.side !== undefined) out.side = line.side;
+          lines.push(out);
+          at += length;
+        }
+      } else lines.push(line);
+    }
+    dto.lines = lines;
+    return dto;
+  }
+
+  // ------------------------------------------------------------------ Korean, romanised by rule
+  //
+  // Hangul spells out its own sounds, so a line can be romanised from its letters when the
+  // lyric file brings no Latin version of its own (Revised Romanisation letter values, a
+  // final consonant carried over to a following vowel; close rather than perfect).
+  const KO_INITIAL = ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"];
+  const KO_MEDIAL = ["a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"];
+  const KO_FINAL = ["", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "l", "l", "l", "p", "l", "m", "p", "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t"];
+  const KO_FINAL_LINKED = ["", "g", "kk", "ks", "n", "nj", "n", "d", "r", "lg", "lm", "lb", "ls", "lt", "lp", "r", "m", "b", "ps", "s", "ss", "ng", "j", "ch", "k", "t", "p", ""];
+  const opensWithVowel = (c) => !!c && isHangul(c) && Math.floor((c.charCodeAt(0) - 0xac00) / 588) === 11;
+
+  function romaniseKorean(text, vowelFollows = false) {
+    let out = "";
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (!isHangul(c)) { out += c; continue; }
+      const index = c.charCodeAt(0) - 0xac00;
+      const final = index % 28;
+      out += KO_INITIAL[Math.floor(index / 588)] + KO_MEDIAL[Math.floor(index / 28) % 21];
+      if (final === 0) continue;
+      // A following syllable that opens with a vowel takes this consonant with it.
+      const linked = i + 1 < text.length ? opensWithVowel(text[i + 1]) : vowelFollows;
+      out += linked ? KO_FINAL_LINKED[final] : KO_FINAL[final];
+    }
+    return out;
+  }
+
+  function romaniseKoreanLine(line) {
+    if (![...line.text].some(isHangul)) return null;
+    if (!line.words?.length) return { t: line.t, e: line.e, text: romaniseKorean(line.text) };
+    const words = line.words.map((word, i) => {
+      // Pieces of one word are joined, so the next piece decides how this one ends.
+      const next = word.j === true && i + 1 < line.words.length ? line.words[i + 1].x : "";
+      const out = { t: word.t, e: word.e, x: romaniseKorean(word.x, opensWithVowel(next[0])) };
+      if (word.j === true) out.j = true;
+      return out;
+    });
+    return { t: line.t, e: line.e, text: join(words), words };
+  }
+
+  // Rough sung-syllable count of original text: kana one each (small ya/yu/yo and vowels
+  // merge into the one before), kanji about two, Latin about one per two letters.
+  function sourceSyllables(text) {
+    let n = 0;
+    for (const c of text) {
+      if ("ゃゅょぁぃぅぇぉゎャュョァィゥェォヮ".includes(c)) continue;
+      const code = c.codePointAt(0);
+      if ((code >= 0x3041 && code <= 0x30ff) || isHangul(c)) n += 1;
+      else if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) n += 2;
+      else if (isLetterOrDigit(c)) n += code < 0x250 ? 0.5 : 1;
+    }
+    return n;
+  }
+
+  // Syllables (morae) in a romanised word: one per vowel, a syllabic n, a doubled consonant.
+  function latinSyllables(token) {
+    const s = token.toLowerCase();
+    const vowel = (c) => "aeiouāēīōūâêîôû".includes(c);
+    let n = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i], next = i + 1 < s.length ? s[i + 1] : "";
+      if (vowel(c)) n++;
+      else if (c === "n" && !vowel(next) && next !== "y" && i > 0) n++;
+      else if (/\p{L}/u.test(c) && c === next && c !== "n") n++;
+      else if (/\p{Nd}/u.test(c)) n++;
+    }
+    return n;
+  }
+
+  // Romaji, pinyin and the like often arrive as one untimed line: spread its words over the
+  // sung line by syllable share.
+  function spreadRomanText(line, romText) {
+    const source = line.words.filter((w) => w.e > w.t).map((w) => ({ t: w.t, e: w.e, weight: sourceSyllables(w.x) })).filter((w) => w.weight > 0);
+    const total = source.reduce((sum, w) => sum + w.weight, 0);
+    if (total <= 0) return null;
+    const tokens = romText.split(/\s+/u).filter(Boolean);
+    if (!tokens.length) return null;
+    const weights = tokens.map((t) => Math.max(1, latinSyllables(t)));
+    const romTotal = weights.reduce((a, b) => a + b, 0);
+    const timeAt = (share) => {
+      const target = share * total;
+      let before = 0;
+      for (const w of source) {
+        if (target <= before + w.weight) return w.t + (w.e - w.t) * Math.min(1, Math.max(0, (target - before) / w.weight));
+        before += w.weight;
+      }
+      return source[source.length - 1].e;
+    };
+    const round3 = (v) => Math.round(v * 1000) / 1000;
+    const words = [];
+    let done = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const start = timeAt(done / romTotal);
+      done += weights[i];
+      words.push({ t: round3(start), e: round3(timeAt(done / romTotal)), x: tokens[i] });
+    }
+    return { t: words[0].t, e: words[words.length - 1].e, text: join(words), words };
+  }
+
+  // Apple spaces its Korean romanisation one syllable at a time; each Korean piece takes one
+  // token per Hangul syllable plus one per Latin word inside it. Null when counts differ.
+  function timeRomanText(line, romText) {
+    const tokens = [];
+    for (const raw of romText.split(/\s+/u).filter(Boolean)) {
+      if (![...raw].some(isLetterOrDigit) && tokens.length) tokens[tokens.length - 1] += raw;
+      else tokens.push(raw);
+    }
+    const words = [];
+    let at = 0;
+    for (let i = 0; i < line.words.length; i++) {
+      const word = line.words[i];
+      let need = 0, inLatin = false;
+      for (const c of word.x) {
+        if (isHangul(c)) { need++; inLatin = false; }
+        else if (isLetterOrDigit(c)) { if (!inLatin) need++; inLatin = true; }
+        else inLatin = false;
+      }
+      if (need === 0) continue;
+      if (at + need > tokens.length) return null;
+      const x = tokens.slice(at, at + need).join(" ");
+      at += need;
+      const next = i + 1 < line.words.length ? line.words[i + 1].x : "";
+      const out = { t: word.t, e: word.e, x };
+      if (word.j === true && ![...word.x].some(isHangul) && ![...next].some(isHangul)) out.j = true;
+      words.push(out);
+    }
+    if (at !== tokens.length || !words.length) return null;
+    return { t: line.t, e: line.e, text: join(words), words };
+  }
+
+  function addKoreanRomanisation(lyrics) {
+    for (const line of lyrics.lines) {
+      if (!line.rom) { const rom = romaniseKoreanLine(line); if (rom) line.rom = rom; continue; }
+      // Apple sometimes ships Korean romanisation as one untimed line: borrow the Korean words' times.
+      if (line.words?.length && !line.rom.words?.length && [...line.text].some(isHangul))
+        line.rom = timeRomanText(line, line.rom.text) ?? romaniseKoreanLine(line) ?? line.rom;
+    }
+  }
+
+  function timeUntimedRomanisation(lyrics) {
+    if (lyrics.timing !== TIMING.WORD) return;
+    const fix = (line) => {
+      const rom = line.rom;
+      if (!rom || rom.words?.length || !line.words?.length || !rom.text?.trim()) return;
+      line.rom = spreadRomanText(line, rom.text) ?? rom;
+    };
+    for (const line of lyrics.lines) {
+      fix(line);
+      if (line.bg) fix(line.bg);
+    }
+  }
+
+  // ------------------------------------------------------------------ choosing between answers
+
+  const rank = (timing) => ({ word: 3, line: 2, plain: 1 })[timing] || 0;
+  function quality(dto) {
+    const source = dto.source || "";
+    return rank(dto.timing) * 10 + (source === "Apple Music" ? 3 : /lrc\.red/i.test(source) ? 2 : /LyricsPlus/i.test(source) ? 1 : 0);
+  }
+  const hasLyrics = (value) => !!value && value.timing !== TIMING.NONE && value.lines.length > 0;
+  function preferLyrics(current, candidate) {
+    if (!hasLyrics(candidate)) return false;
+    if (!hasLyrics(current)) return true;
+    if (rank(candidate.timing) !== rank(current.timing)) return rank(candidate.timing) > rank(current.timing);
+    if (!!candidate.local !== !!current.local) return !candidate.local;
+    return quality(candidate) > quality(current);
+  }
+
+  // ------------------------------------------------------------------ web plumbing
+
+  const str = (o, name) => (o && typeof o === "object" && typeof o[name] === "string" ? o[name] : "");
+  const num = (o, name) => (o && typeof o === "object" && typeof o[name] === "number" ? o[name] : 0);
+
+  async function getText(url, timeoutSeconds = 10, signal) {
+    const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
+    try {
+      const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, credentials: "omit" });
+      if (!response.ok) return null;
+      const text = await response.text();
+      // Lyrics are small. Anything huge is not lyrics.
+      return text.length > 2000000 ? null : text;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function getJson(url, timeoutSeconds = 10, signal) {
+    const text = await getText(url, timeoutSeconds, signal);
+    if (text === null) return null;
+    try { return JSON.parse(text); } catch (e) {
+      log(`lyrics: JSON from ${new URL(url).host} was unreadable`);
+      return null;
+    }
+  }
+
+  const q = encodeURIComponent;
+  const seconds = (duration) => String(Math.round(duration));
+
+  // ------------------------------------------------------------------ lrc.red (Apple TTML)
+
+  async function askLrcRed(query, signal) {
+    const doc = await getJson("https://lrc.red/api/v1?" + query, 10, signal);
+    const rows = [];
+    if (!doc || !Array.isArray(doc.results)) return rows;
+    for (const row of doc.results) {
+      const link = str(row, "lyricsUrl"), timing = str(row, "timing_type");
+      if (!/^https:\/\//i.test(link) || timing === TIMING.NONE) continue;
+      rows.push({ title: str(row, "track_name"), artist: str(row, "artist_name"), album: str(row, "album_name"), duration: num(row, "duration"), timing, url: link });
+    }
+    return rows;
+  }
+
+  async function fromLrcRed(title, artist, album, duration, signal) {
+    let pick = null;
+    const length = duration > 0 ? `&duration=${seconds(duration)}` : "";
+    // Songs on the album itself come first: the album tells versions of one title apart.
+    if (album) {
+      const onAlbum = (await askLrcRed(`artist=${q(firstArtist(artist))}&album=${q(album)}${length}`, signal))
+        .filter((r) => albumMatches(album, r.album) && artistMatches(artist, r.artist));
+      pick = onAlbum.filter((r) => titleMatches(title, r.title))
+        .sort((a, b) => (b.timing === TIMING.WORD) - (a.timing === TIMING.WORD)
+          || (duration > 0 ? Math.abs(a.duration - duration) - Math.abs(b.duration - duration) : 0))[0] ?? null;
+      if (!pick && duration > 0) {
+        // Same album, same length to the second, title written in another script. Only
+        // across scripts: two English titles that merely share a length are different songs.
+        const sameLength = onAlbum.filter((r) => r.duration > 0 && Math.abs(r.duration - duration) <= 1.2 && isLatinTitle(title) !== isLatinTitle(r.title));
+        if (sameLength.length === 1) pick = sameLength[0];
+      }
+    }
+    if (!pick) {
+      const attempts = [[title, artist]];
+      const loose = [baseTitle(title), firstArtist(artist)];
+      if (loose[0] !== title || loose[1] !== artist) attempts.push(loose);
+      for (const [askTitle, askArtist] of attempts) {
+        let bestScore = -1;
+        for (const row of await askLrcRed(`track=${q(askTitle)}&artist=${q(askArtist)}${length}`, signal)) {
+          if (!titleMatches(title, row.title) || !artistMatches(artist, row.artist)) continue;
+          // The length picks between cuts of the same song, but it cannot veto.
+          const score = (row.timing === TIMING.WORD ? 10 : 0) + (norm(row.title) === norm(title) ? 4 : 0)
+            + (albumMatches(album, row.album) ? 15 : 0)
+            + (duration > 0 && row.duration > 0 && durationMatches(duration, row.duration) ? 20 + 3.5 - Math.abs(duration - row.duration) : 0);
+          if (score > bestScore) { bestScore = score; pick = row; }
+        }
+        if (pick) break;
+      }
+    }
+    if (!pick) return null;
+    const parsed = parseTtml(await getText(pick.url, 10, signal));
+    if (parsed) parsed.source = "Apple Music (lrc.red)";
+    return parsed;
+  }
+
+  // ------------------------------------------------------------------ LyricsPlus (Apple, Musixmatch)
+
+  async function fromLyricsPlus(title, artist, album, duration, signal) {
+    let query = `title=${q(title)}&artist=${q(artist)}`;
+    if (album) query += `&album=${q(album)}`;
+    if (duration > 0) query += `&duration=${seconds(duration)}`;
+    const doc = await getJson("https://lyricsplus.binimum.org/v2/lyrics/get?" + query, 8, signal);
+    if (!doc || !Array.isArray(doc.lyrics)) return null;
+    const meta = doc.metadata && typeof doc.metadata === "object" ? doc.metadata : null;
+    // This service answers with its closest guess, so check it is the same song.
+    if (meta && str(meta, "title") && !titleMatches(title, str(meta, "title"))) return null;
+    const persons = new Set();
+    if (meta?.agents && typeof meta.agents === "object")
+      for (const [name, agent] of Object.entries(meta.agents)) if (["person", ""].includes(str(agent, "type"))) persons.add(name);
+    const sides = new Map();
+    const dto = { timing: TIMING.NONE, duet: false, local: false, source: "LyricsPlus", lines: [] };
+    const source = meta ? str(meta, "source") : "";
+    if (/apple/i.test(source)) dto.source = "Apple Music (LyricsPlus)";
+    else if (source) dto.source = source + " (LyricsPlus)";
+    let anyWords = false;
+    const wordType = str(doc, "type") === "Word";
+    for (const row of doc.lyrics) {
+      const start = num(row, "time") / 1000;
+      const line = { t: start, e: start + num(row, "duration") / 1000, text: squash(str(row, "text")) };
+      const singer = row?.element && typeof row.element === "object" ? str(row.element, "singer") : "";
+      if (singer && persons.has(singer)) {
+        let side = sides.get(singer);
+        if (side === undefined) { side = sides.size % 2; sides.set(singer, side); }
+        if (side === 1) line.side = 1;
+      }
+      if (Array.isArray(row?.syllabus)) {
+        const main = [], bg = [];
+        for (const s of row.syllabus) {
+          const raw = str(s, "text");
+          if (!raw.trim()) continue;
+          const t = num(s, "time") / 1000;
+          const word = { t, e: t + Math.max(0, num(s, "duration") / 1000), x: raw.trim() };
+          if (!isWs(raw[raw.length - 1])) word.j = true;
+          (s.isBackground === true ? bg : main).push(word);
+        }
+        if (main.length) delete main[main.length - 1].j;
+        if (bg.length) delete bg[bg.length - 1].j;
+        if (main.length && wordType) {
+          anyWords = true;
+          line.words = main;
+          line.text = join(main);
+        }
+        if (bg.length) {
+          trimBrackets(bg);
+          if (bg.length) line.bg = { t: bg[0].t, e: bg[bg.length - 1].e, text: join(bg), words: bg };
+        }
+      }
+      if (!line.text && !line.bg) continue;
+      dto.lines.push(line);
+    }
+    if (!dto.lines.length) return null;
+    const timed = dto.lines.some((l) => l.t > 0 || l.e > 0);
+    dto.timing = !timed ? TIMING.PLAIN : anyWords ? TIMING.WORD : TIMING.LINE;
+    dto.duet = sides.size > 1 && dto.lines.some((l) => l.side === 1) && dto.lines.some((l) => l.side !== 1);
+    if (!dto.duet) for (const l of dto.lines) delete l.side;
+    if (Array.isArray(meta?.songWriters)) {
+      const writers = meta.songWriters.filter((w) => typeof w === "string" && w);
+      if (writers.length) dto.writers = writers;
+    }
+    return dto;
+  }
+
+  // ------------------------------------------------------------------ LRCLIB (line by line)
+
+  async function fromLrcLib(title, artist, album, duration, signal) {
+    // A transcription in Latin letters of a Japanese, Korean or Chinese song is a different
+    // thing from its lyrics; when both exist, the song's own script wins.
+    const ownScript = (text) => [...text].some((c) => c.codePointAt(0) >= 0x370);
+    let pick = null;
+    const found = await getJson(`https://lrclib.net/api/search?track_name=${q(baseTitle(title))}&artist_name=${q(firstArtist(artist))}`, 10, signal);
+    if (Array.isArray(found)) {
+      let bestScore = -1;
+      for (const row of found) {
+        const gotDuration = num(row, "duration");
+        if (!titleMatches(title, str(row, "trackName")) || !artistMatches(artist, str(row, "artistName"))) continue;
+        const timed = str(row, "syncedLyrics");
+        const text = timed || str(row, "plainLyrics");
+        if (!text) continue;
+        const score = (timed ? 10 : 0) + (ownScript(text) ? 6 : 0)
+          + (duration > 0 && gotDuration > 0 && durationMatches(duration, gotDuration) ? 20 + 3.5 - Math.abs(duration - gotDuration) : 0);
+        if (score > bestScore) { bestScore = score; pick = row; }
+      }
+    }
+    if (!pick && duration > 0) {
+      const exact = await getJson(`https://lrclib.net/api/get?track_name=${q(title)}&artist_name=${q(artist)}`
+        + (album ? `&album_name=${q(album)}` : "") + `&duration=${seconds(duration)}`, 10, signal);
+      if (exact && typeof exact === "object" && !Array.isArray(exact) && "id" in exact) pick = exact;
+    }
+    if (!pick) return null;
+    const dto = { timing: TIMING.NONE, duet: false, local: false, source: "LRCLIB", lines: [] };
+    const synced = str(pick, "syncedLyrics");
+    if (synced) {
+      for (const raw of synced.split(/\r?\n/)) {
+        const match = /^\s*\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/.exec(raw);
+        if (match) dto.lines.push({ t: Number(match[1]) * 60 + Number(match[2]), e: 0, text: match[3].trim() });
+      }
+      dto.lines.sort((a, b) => a.t - b.t);
+      // A line lasts until the next one starts. Empty lines only mark a pause.
+      for (let i = 0; i < dto.lines.length; i++)
+        dto.lines[i].e = i + 1 < dto.lines.length ? dto.lines[i + 1].t : (duration > 0 ? duration : dto.lines[i].t + 5);
+      dto.lines = dto.lines.filter((l) => l.text.length > 0);
+      if (dto.lines.length) { dto.timing = TIMING.LINE; return dto; }
+    }
+    const plainText = str(pick, "plainLyrics");
+    if (!plainText) return null;
+    dto.lines = plainText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((text) => ({ t: 0, e: 0, text }));
+    dto.timing = TIMING.PLAIN;
+    return dto.lines.length ? dto : null;
+  }
+
+  // ------------------------------------------------------------------ Apple Music's own files
+  //
+  // While its lyrics view is open, Apple Music downloads each song's lyrics and Windows keeps
+  // the answer as a file; the DLL lists and reads them. A file names its song only by
+  // Apple's catalogue number, so the store is asked once which song each number is.
+
+  const IDS_KEY = "aml.appleIds";
+  let appleIds = {};
+  try { appleIds = JSON.parse(localStorage.getItem(IDS_KEY) || "{}") || {}; } catch (e) { appleIds = {}; }
+  let backoffUntil = 0;
+  let resolving = false;
+  const region = (() => { try { return new Intl.Locale(navigator.language).maximize().region || ""; } catch (e) { return ""; } })();
+
+  function saveAppleIds() {
+    try { localStorage.setItem(IDS_KEY, JSON.stringify(appleIds)); } catch (e) { /* full: the ids are looked up again */ }
+  }
+
+  // Tries the home store, then others: a release sold only in Japan is unknown elsewhere.
+  // A network failure is remembered like a miss and retried after 10 minutes.
+  async function resolveAppleId(id) {
+    if (Date.now() < backoffUntil) return false;
+    const entry = { title: "", artist: "", album: "", duration: 0, known: false, triedAt: Date.now() };
+    for (const country of [...new Set([region, "US", "JP", "KR"].filter(Boolean))]) {
+      let response;
+      try {
+        response = await fetch(`https://itunes.apple.com/lookup?id=${q(id)}&country=${q(country)}`, { signal: AbortSignal.timeout(8000), credentials: "omit" });
+      } catch (e) {
+        log(`lyrics: store lookup for Apple id ${id} failed, retrying in 10 minutes`);
+        break;
+      }
+      if (response.status === 403 || response.status === 429) { backoffUntil = Date.now() + 60000; return false; }
+      if (!response.ok) continue;
+      let doc;
+      try { doc = await response.json(); } catch (e) { continue; }
+      const row = (Array.isArray(doc?.results) ? doc.results : []).find((r) => str(r, "trackName"));
+      if (row) {
+        Object.assign(entry, { title: str(row, "trackName"), artist: str(row, "artistName"), album: str(row, "collectionName"), duration: num(row, "trackTimeMillis") / 1000, known: true });
+        break;
+      }
+    }
+    appleIds[id] = entry;
+    saveAppleIds();
+    return entry.known;
+  }
+
+  // Works through unknown numbers newest first, a few seconds apart, so the store's lookup
+  // limit is never reached. Tells the page when one is learned.
+  async function resolveAppleIds(files) {
+    if (resolving) return;
+    resolving = true;
+    try {
+      const stale = (e) => !e || (!e.known && Date.now() - e.triedAt > 600000);
+      const ids = [...new Set([...files].sort((a, b) => b.written - a.written).map((f) => f.id))].filter((id) => stale(appleIds[id])).slice(0, 8);
+      for (const id of ids) {
+        if (await resolveAppleId(id)) notifyChanged();
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    } finally {
+      resolving = false;
+    }
+  }
+
+  function appleTtml(json) {
+    try {
+      const data = JSON.parse(json)?.data;
+      const attributes = Array.isArray(data) && data.length ? data[0]?.attributes : null;
+      return str(attributes, "ttmlLocalizations") || str(attributes, "ttml");
+    } catch (e) {
+      return "";
+    }
+  }
+
+  async function fromAppleMusic(title, artist, album, duration) {
+    if (!bridge) return null;
+    const files = await bridge.appleFiles();
+    if (!files.length) return null;
+    // Identifying an unknown number needs the network: do it in the background.
+    void resolveAppleIds(files);
+    let best = null, bestScore = -1;
+    const unknown = [];
+    const now = Date.now();
+    for (const file of files) {
+      const entry = appleIds[file.id];
+      if (!entry) continue;
+      if (!entry.known) {
+        // The store could not name it. Still usable if it was saved just now and runs exactly
+        // as long as the song that is playing.
+        if (duration > 0 && file.length > 0 && Math.abs(file.length - duration) <= 2.5 && now - file.written < 240000) unknown.push(file);
+        continue;
+      }
+      if (!titleMatches(title, entry.title) || !artistMatches(artist, entry.artist)) continue;
+      // Same title on another album can be another language version: when both albums are
+      // known and differ, skip the file (the web lookups, which know the album, cover it).
+      const albumKnown = album.length > 0 && !!entry.album;
+      const sameAlbum = albumKnown && albumMatches(album, entry.album);
+      if (albumKnown && !sameAlbum) continue;
+      const length = file.length > 0 ? file.length : entry.duration;
+      const score = (duration > 0 && length > 0 && durationMatches(duration, length) ? 20 : 0) + (sameAlbum ? 30 : 0)
+        + (norm(entry.title) === norm(title) ? 4 : 0) + (file.written - now) / 86400000 / 1000;
+      if (score > bestScore) { bestScore = score; best = file; }
+    }
+    if (!best && new Set(unknown.map((f) => f.id)).size === 1) best = unknown[0];
+    if (!best) return null;
+    const dto = parseTtml(appleTtml(await bridge.appleFile(best.path) || ""));
+    if (!dto) return null;
+    fixLiteralBreaks(dto);
+    dto.source = "Apple Music";
+    dto.local = true;
+    return dto;
+  }
+
+  async function localFallback(title, artist, album, duration) {
+    try { return await fromAppleMusic(title, artist, album, duration); } catch (e) {
+      log("lyrics: Apple Music file read failed: " + e.message);
+      return null;
+    }
+  }
+
+  // ------------------------------------------------------------------ the lookup
+
+  // All sources start together. Returns the first useful answer, then lets slower ones
+  // improve the saved copy (improved() is told).
+  async function fetchAll(title, artist, album, duration, improved) {
+    let best = null, bestPriority = Infinity;
+    const consider = (candidate, priority) => {
+      if (!candidate?.lines?.length) return false;
+      candidate = fixLiteralBreaks(candidate);
+      if (best && (rank(candidate.timing) < rank(best.timing) || (rank(candidate.timing) === rank(best.timing) && priority >= bestPriority))) return false;
+      best = candidate;
+      bestPriority = priority;
+      return true;
+    };
+    const budget = new AbortController();
+    const budgetTimer = setTimeout(() => budget.abort(), 12000);
+    const start = (source, priority) => {
+      const entry = { priority };
+      entry.promise = source(title, artist, album, duration, budget.signal)
+        .catch((e) => { log("lyrics: source failed: " + e.message); return null; })
+        .then((value) => { entry.value = value; return entry; });
+      return entry;
+    };
+    let pending = [start(fromLrcRed, 0), start(fromLyricsPlus, 1), start(fromLrcLib, 2)];
+    const GRACE = {};
+    let grace = new Promise((resolve) => budget.signal.addEventListener("abort", () => resolve(GRACE), { once: true }));
+    while (pending.length) {
+      const done = await Promise.race([...pending.map((p) => p.promise), grace]);
+      if (done === GRACE) break;
+      pending = pending.filter((p) => p !== done);
+      consider(done.value, done.priority);
+      if (best?.timing === TIMING.WORD && bestPriority <= 0) break;
+      if (best) grace = new Promise((resolve) => setTimeout(() => resolve(GRACE), best.timing === TIMING.WORD ? 300 : 900));
+    }
+    const first = best ?? { timing: TIMING.NONE, duet: false, local: false, lines: [] };
+    (async () => {
+      try {
+        while (pending.length) {
+          const done = await Promise.race(pending.map((p) => p.promise));
+          pending = pending.filter((p) => p !== done);
+          if (consider(done.value, done.priority) && best) improved(best);
+        }
+      } catch (e) {
+        log("lyrics: background upgrade failed: " + e.message);
+      } finally {
+        clearTimeout(budgetTimer);
+      }
+    })();
+    return first;
+  }
+
+  // Remembered answers: in memory, and on disk (this web view's own storage) so a song
+  // played again needs no lookup. Word-timed lyrics are final; anything less is looked up
+  // again after a week.
+  const memory = new Map();
+  const inflight = new Map();
+  const DISK = "aml.lyr.";
+  const DISK_INDEX = "aml.lyr.index";
+  const DISK_MAX = 60;
+
+  function readDisk(key) {
+    try {
+      const dto = JSON.parse(localStorage.getItem(DISK + key) || "null");
+      if (!dto?.lines?.length) return null;
+      if (dto.timing !== TIMING.WORD && Date.now() - (dto.savedAt || 0) > 7 * 86400000) return null;
+      return fixLiteralBreaks(dto);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function writeDisk(key, dto) {
+    let index = [];
+    try { index = JSON.parse(localStorage.getItem(DISK_INDEX) || "[]"); } catch (e) { index = []; }
+    index = index.filter((k) => k !== key);
+    index.push(key);
+    const text = JSON.stringify(dto);
+    for (;;) {
+      while (index.length > DISK_MAX) localStorage.removeItem(DISK + index.shift());
+      try {
+        localStorage.setItem(DISK + key, text);
+        localStorage.setItem(DISK_INDEX, JSON.stringify(index));
+        return;
+      } catch (e) {
+        // Storage full: drop the oldest song and try again.
+        if (index.length <= 1) return;
+        localStorage.removeItem(DISK + index.shift());
+      }
+    }
+  }
+
+  function rememberFetched(key, found, notify) {
+    const now = Date.now();
+    const current = memory.get(key);
+    // Never lose timing detail. At equal detail the web lookup wins over the app's file.
+    if (current && now < current.until && !preferLyrics(current.value, found)) return;
+    found.savedAt = now;
+    if (memory.size > 200) memory.clear();
+    memory.set(key, { until: now + (found.local ? 30000 : found.timing === TIMING.NONE ? 180000 : 21600000), value: found });
+    if (found.timing !== TIMING.NONE) writeDisk(key, found);
+    if (notify) notifyChanged();
+  }
+
+  async function getCore(title, artist, album, duration) {
+    [artist, album] = splitAlbum(artist, album);
+    title = title.trim();
+    artist = artist.trim();
+    album = (album || "").trim();
+    if (!title) return { timing: TIMING.NONE, duet: false, local: false, lines: [] };
+    // The album is part of the key: an album of English versions can hold songs with the
+    // same title, artist and length as the originals, and must not share their lyrics.
+    const ak = albumKey(album);
+    const key = `${norm(title)}|${norm(artist)}|${Math.round(duration / 4)}` + (ak ? "|" + ak : "");
+    const hit = memory.get(key);
+    if (hit && Date.now() < hit.until) {
+      if (hit.value.timing === TIMING.WORD) return hit.value;
+      const local = await localFallback(title, artist, album, duration);
+      if (!local || !preferLyrics(hit.value, local)) return hit.value;
+      rememberFetched(key, local, false);
+      return local;
+    }
+    if (inflight.has(key)) return inflight.get(key);
+    const job = (async () => {
+      try {
+        let saved = readDisk(key);
+        if (saved && !saved.local) {
+          const upgrade = saved.timing === TIMING.WORD ? null : await localFallback(title, artist, album, duration);
+          if (upgrade && preferLyrics(saved, upgrade)) saved = upgrade;
+          rememberFetched(key, saved, false);
+          return saved;
+        }
+        let found = await fetchAll(title, artist, album, duration, (improved) => rememberFetched(key, improved, true));
+        if (saved && preferLyrics(found, saved)) found = saved;
+        if (found.timing !== TIMING.WORD) {
+          const local = await localFallback(title, artist, album, duration);
+          if (local && preferLyrics(found, local)) found = local;
+        }
+        rememberFetched(key, found, false);
+        log(`lyrics: '${title}' | '${artist}' | ${Math.round(duration)}s -> ${found.timing} from ${found.source || "nowhere"} (${found.lines.length} lines)`);
+        return found;
+      } finally {
+        inflight.delete(key);
+      }
+    })();
+    inflight.set(key, job);
+    return job;
+  }
+
+  // What /api/lyrics answers in the Remote: the lyrics plus Korean romanisation and timed
+  // romanisation, on a copy (the remembered one stays as fetched).
+  async function get(title, artist, album, duration) {
+    const lyrics = structuredClone(await getCore(String(title || ""), String(artist || ""), String(album || ""), Number(duration) || 0));
+    addKoreanRomanisation(lyrics);
+    timeUntimedRomanisation(lyrics);
+    return lyrics;
+  }
+
+  return {
+    get,
+    setup(options) {
+      log = options.log || log;
+      notifyChanged = options.changed || notifyChanged;
+      bridge = options.bridge || bridge;
+    },
+  };
+})();

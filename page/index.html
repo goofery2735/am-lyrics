@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en" class="embed">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lyrics</title>
+<!-- The page shows text from lyrics websites, so it may run only its own files and talk only to
+     the lyrics sources in lyrics-fetch.js. Add a host here when a source is added there. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://lrc.red https://lyricsplus.binimum.org https://lrclib.net https://itunes.apple.com; object-src 'none'; base-uri 'none'">
+<!-- The am-lyrics page inside Apple Music's lyrics panel. sync-page.py replaces __V__ with a
+     stamp of the page's contents when it deploys, so an update is never served from cache. -->
+<link rel="stylesheet" href="mod.css?v=__V__">
+<link rel="stylesheet" href="shared/lyrics.css?v=__V__">
+</head>
+<body>
+<section id="tab-lyrics" class="tab-panel lyrics-panel active">
+  <div id="lyricsState" class="lyrics-state" role="status" aria-live="polite"></div>
+  <div id="lyricsBody" class="lyrics-body"></div>
+</section>
+<script src="lyrics-fetch.js?v=__V__"></script>
+<script src="shared/lyrics-component.js?v=__V__"></script>
+<script src="standalone.js?v=__V__"></script>
+</body>
+</html>
