@@ -710,45 +710,53 @@ window.AmlLyricsFetch = (() => {
     try { localStorage.setItem(IDS_KEY, JSON.stringify(appleIds)); } catch (e) { /* full: the ids are looked up again */ }
   }
 
-  // Tries the home store, then others: a release sold only in Japan is unknown elsewhere.
-  // A network failure is remembered like a miss and retried after 10 minutes.
-  async function resolveAppleId(id) {
-    if (Date.now() < backoffUntil) return false;
-    const entry = { title: "", artist: "", album: "", duration: 0, known: false, triedAt: Date.now() };
+  // Asks the store about up to 100 numbers at once: the home store first, then others for
+  // the rest (a release sold only in Japan is unknown elsewhere). Numbers no store knows are
+  // asked again after 10 minutes; after a failed request everything waits a minute.
+  // Returns how many were learned.
+  async function resolveBatch(ids) {
+    let left = ids, learned = 0;
     for (const country of [...new Set([region, "US", "JP", "KR"].filter(Boolean))]) {
-      let response;
-      try {
-        response = await fetch(`https://itunes.apple.com/lookup?id=${q(id)}&country=${q(country)}`, { signal: AbortSignal.timeout(8000), credentials: "omit" });
-      } catch (e) {
-        log(`lyrics: store lookup for Apple id ${id} failed, retrying in 10 minutes`);
-        break;
-      }
-      if (response.status === 403 || response.status === 429) { backoffUntil = Date.now() + 60000; return false; }
-      if (!response.ok) continue;
       let doc;
-      try { doc = await response.json(); } catch (e) { continue; }
-      const row = (Array.isArray(doc?.results) ? doc.results : []).find((r) => str(r, "trackName"));
-      if (row) {
-        Object.assign(entry, { title: str(row, "trackName"), artist: str(row, "artistName"), album: str(row, "collectionName"), duration: num(row, "trackTimeMillis") / 1000, known: true });
-        break;
+      try {
+        const response = await fetch(`https://itunes.apple.com/lookup?id=${left.map(q).join(",")}&country=${q(country)}`, { signal: AbortSignal.timeout(15000), credentials: "omit" });
+        if (response.status === 403 || response.status === 429) throw new Error("the store asked to slow down");
+        doc = response.ok ? await response.json() : null;
+      } catch (e) {
+        log(`lyrics: store lookup for ${left.length} Apple ids failed (${e.message}), waiting a minute`);
+        backoffUntil = Date.now() + 60000;
+        saveAppleIds();
+        return learned;
       }
+      for (const row of Array.isArray(doc?.results) ? doc.results : []) {
+        const id = String(row?.trackId ?? "");
+        if (!str(row, "trackName") || !left.includes(id)) continue;
+        appleIds[id] = { title: str(row, "trackName"), artist: str(row, "artistName"), album: str(row, "collectionName"), duration: num(row, "trackTimeMillis") / 1000, known: true, triedAt: Date.now() };
+        learned++;
+      }
+      left = left.filter((id) => !appleIds[id]?.known);
+      if (!left.length) break;
     }
-    appleIds[id] = entry;
+    for (const id of left) appleIds[id] = { title: "", artist: "", album: "", duration: 0, known: false, triedAt: Date.now() };
     saveAppleIds();
-    return entry.known;
+    return learned;
   }
 
-  // Works through unknown numbers newest first, a few seconds apart, so the store's lookup
-  // limit is never reached. Tells the page when one is learned.
-  async function resolveAppleIds(files) {
+  // Works through all unknown numbers, those as long as the playing song first, then the
+  // newest. Batches go a few seconds apart, so the store's lookup limit is never reached.
+  // Tells the page when some are learned.
+  async function resolveAppleIds(files, duration) {
     if (resolving) return;
     resolving = true;
     try {
       const stale = (e) => !e || (!e.known && Date.now() - e.triedAt > 600000);
-      const ids = [...new Set([...files].sort((a, b) => b.written - a.written).map((f) => f.id))].filter((id) => stale(appleIds[id])).slice(0, 8);
-      for (const id of ids) {
-        if (await resolveAppleId(id)) notifyChanged();
-        await new Promise((r) => setTimeout(r, 2000));
+      const fits = (f) => (duration > 0 && f.length > 0 && Math.abs(f.length - duration) <= 2.5 ? 1 : 0);
+      const ids = [...new Set([...files].sort((a, b) => fits(b) - fits(a) || b.written - a.written).map((f) => f.id))].filter((id) => stale(appleIds[id]));
+      for (let i = 0; i < ids.length && Date.now() >= backoffUntil; i += 100) {
+        if (i) await new Promise((r) => setTimeout(r, 4000));
+        const learned = await resolveBatch(ids.slice(i, i + 100));
+        log(`lyrics: ${learned} of ${Math.min(100, ids.length - i)} saved Apple lyrics identified, ${Math.max(0, ids.length - i - 100)} to go`);
+        if (learned) notifyChanged();
       }
     } finally {
       resolving = false;
@@ -770,7 +778,7 @@ window.AmlLyricsFetch = (() => {
     const files = await bridge.appleFiles();
     if (!files.length) return null;
     // Identifying an unknown number needs the network: do it in the background.
-    void resolveAppleIds(files);
+    void resolveAppleIds(files, duration);
     let best = null, bestScore = -1;
     const unknown = [];
     const now = Date.now();

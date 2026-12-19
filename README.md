@@ -8,6 +8,7 @@ Apple Music's own lyrics are already good when Apple has them: words fill in as 
 
 - **Lyrics where Apple has none.** Many songs have no lyrics in Apple Music, or only lyrics without timing, which do not follow the song. am-lyrics checks Apple first, then lrc.red, LyricsPlus and LRCLIB, and uses the best timed version it finds (word by word when available, else line by line).
 - **Romanisation on every Japanese, Korean and Chinese song.** Apple shows pronunciation only for songs it has prepared it for. am-lyrics makes its own reading for any lyrics in those languages, including lyrics from the other sources.
+- **Full-screen lyrics for those songs too.** Apple's full-screen player greys out its Lyrics button and centres the cover when Apple has no lyrics. When am-lyrics finds some, the button works and the lyrics open beside the cover as usual.
 - **Bigger full-screen lyrics.** In the full-screen player the text is larger with more space between lines.
 
 What it does not do (yet):
@@ -35,7 +36,7 @@ To remove it, open Windhawk and delete the mod (Apple's own lyrics come back). T
 
 ## Notes
 
-- **Where lyrics come from.** Apple Music's own lyrics are used first: while the lyrics view is open, Apple Music saves them on your PC, and the mod reads that file. For each song it also asks lrc.red, LyricsPlus and LRCLIB, sending the song's title, artist and album. To find out which song a saved Apple lyrics file belongs to, it asks Apple's public iTunes lookup (itunes.apple.com) with the Apple song numbers of recently saved lyrics files and a country code. Nothing else leaves your PC.
+- **Where lyrics come from.** Apple Music's own lyrics are used first: while the lyrics view is open, Apple Music saves them on your PC, and the mod reads that file. For each song it also asks lrc.red, LyricsPlus and LRCLIB, sending the song's title, artist and album. To find out which song a saved Apple lyrics file belongs to, it asks Apple's public iTunes lookup (itunes.apple.com) with the Apple song numbers of the saved lyrics files and a country code. Nothing else leaves your PC.
 - **Files.** Everything lives in `C:\Users\Public\AMLyrics` (more exactly `%PUBLIC%\AMLyrics`). SETUP.bat makes that folder yours and locks it so only you, Windows and administrators can change it, because Apple Music loads code from it. The Windhawk part refuses to load the mod if it belongs to another account on the PC.
 - **Log.** If something looks wrong, `C:\Users\Public\AMLyrics\amlyrics.log` says what the mod saw.
 - This is an unofficial mod. It is not made or supported by Apple.

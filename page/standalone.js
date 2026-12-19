@@ -658,6 +658,16 @@
     }
   });
 
+  // Tells the DLL whether there are lyrics to show: it opens the full-screen player's lyrics
+  // side for songs Apple has none for.
+  let toldStatus = "";
+  function tellStatus() {
+    const status = component?.LYR.status || "";
+    if (!status || status === toldStatus) return;
+    toldStatus = status;
+    post({ type: "lyrics", status });
+  }
+
   // ------------------------------------------------------------------ start
 
   function boot() {
@@ -682,6 +692,7 @@
     setInterval(() => {
       if (media.last) onMedia(media.last, true);
       publish();
+      tellStatus();
     }, 250);
   }
 

@@ -183,6 +183,28 @@ void DumpNode(const Xaml::DependencyObject& node, int depth, FILE* out, int& cou
             swprintf(size, 96, L" op=%.2f", fe.Opacity());
             line += size;
         }
+        if (auto toggle = fe.try_as<Xaml::Controls::Primitives::ToggleButton>()) {
+            auto checked = toggle.IsChecked();
+            line += toggle.IsEnabled() ? L" enabled" : L" DISABLED";
+            line += checked && checked.Value() ? L" checked" : L" unchecked";
+        }
+        if (int column = Xaml::Controls::Grid::GetColumn(fe)) line += L" col=" + std::to_wstring(column);
+        if (int span = Xaml::Controls::Grid::GetColumnSpan(fe); span != 1) line += L" span=" + std::to_wstring(span);
+        if (auto grid = fe.try_as<Xaml::Controls::Grid>(); grid && grid.ColumnDefinitions().Size()) {
+            line += L" columns=";
+            for (auto column : grid.ColumnDefinitions()) {
+                auto width = column.Width();
+                swprintf(size, 96, L"%.4g%ls(%.0f) ", width.Value,
+                         width.GridUnitType == Xaml::GridUnitType::Star ? L"*" : width.GridUnitType == Xaml::GridUnitType::Auto ? L"auto" : L"px",
+                         column.ActualWidth());
+                line += size;
+            }
+        }
+        for (auto group : Xaml::VisualStateManager::GetVisualStateGroups(fe)) {
+            line += L" {" + std::wstring(group.Name()) + L"=" + (group.CurrentState() ? std::wstring(group.CurrentState().Name()) : L"-") + L" of";
+            for (auto state : group.States()) line += L" " + std::wstring(state.Name());
+            line += L"}";
+        }
     }
     fwprintf(out, L"%ls\n", line.c_str());
     int children = Xaml::Media::VisualTreeHelper::GetChildrenCount(node);
@@ -244,9 +266,23 @@ struct Slot {
     std::shared_ptr<std::shared_ptr<LineState>> lastSent = std::make_shared<std::shared_ptr<LineState>>();
 };
 
+// The full-screen player's layout. Apple shuts its lyrics side and greys the Lyrics button
+// out for a song it has no lyrics for; FollowSide opens them when our page has some.
+struct Side {
+    winrt::weak_ref<Xaml::Controls::Control> player;  // Apple's FullScreenPlayerView
+    winrt::weak_ref<Xaml::Controls::Primitives::ToggleButton> button;
+    winrt::weak_ref<Xaml::VisualStateGroup> panes;    // its layouts: Default, LyricsViewOpen
+    winrt::event_token enabledToken{}, clickToken{}, paneToken{};
+    bool ours = false;      // the button is on because of us, not Apple
+    bool open = false;      // the lyrics side is open, or sliding open
+    double movedAt = 0;     // when a slide last started (NowMs)
+    bool wasOpen = false;   // it was when we last looked
+    std::atomic<bool> queued{false};
+};
+
 // One per Apple window (main, full-screen player, ...). Everything except the two flags is
 // touched only on that window's own UI thread.
-struct WindowCtx {
+struct WindowCtx : std::enable_shared_from_this<WindowCtx> {
     std::wstring name;
     Xaml::Window window{nullptr};
     Dispatching::DispatcherQueue queue{nullptr};
@@ -254,6 +290,7 @@ struct WindowCtx {
     // A loaded web view whose Apple block was thrown away (Apple rebuilds the panel now and
     // then). The next block reuses it, so the page keeps running instead of loading again.
     Xaml::Controls::WebView2 spare{nullptr};
+    Side side;
     size_t lastFound = 0;
     int failures = 0;    // attach rounds failed in a row
     int skipRounds = 0;  // rounds left to sit out after a failure
@@ -437,6 +474,8 @@ void SeekTo(const Xaml::Controls::WebView2& view, const Json::JsonObject& messag
                      Num(at) + L"}");
 }
 
+void FollowSideSoon();
+
 void OnPageMessage(const winrt::weak_ref<Xaml::Controls::WebView2>& weakView, const winrt::hstring& json) {
     Json::JsonObject message{nullptr};
     if (!Json::JsonObject::TryParse(json, message)) return;
@@ -454,6 +493,10 @@ void OnPageMessage(const winrt::weak_ref<Xaml::Controls::WebView2>& weakView, co
             media = g_mediaJson;
         }
         if (!media.empty()) PostTo(view, media);
+    } else if (type == L"lyrics") {
+        // "loading", "ready", "none", ...: kept on the web view itself, for FollowSide.
+        view.Tag(winrt::box_value(message.GetNamedString(L"status", L"")));
+        FollowSideSoon();
     } else if (type == L"listen") {
         g_listenUntil = NowMs() + std::clamp(message.GetNamedNumber(L"ms", 0), 0.0, 6000.0);
         if (g_listenWake) SetEvent(g_listenWake);
@@ -841,9 +884,184 @@ void Attach(WindowCtx& ctx) {
     }
 }
 
+// ---- full-screen layout ------------------------------------------------------------------
+
+constexpr wchar_t kSideOpen[] = L"LyricsViewOpen";
+constexpr wchar_t kSideShut[] = L"Default";
+
+void FollowSide(WindowCtx& ctx);
+
+// Not at once: Apple may still be in the middle of its own change.
+void FollowSideSoon(const std::shared_ptr<WindowCtx>& ctx) {
+    if (!ctx || ctx->retired || ctx->side.queued.exchange(true)) return;
+    if (!RunOnUi(ctx->queue, [ctx] {
+            ctx->side.queued = false;
+            if (!ctx->retired) FollowSide(*ctx);
+        }))
+        ctx->side.queued = false;
+}
+
+void FollowSideSoon() {
+    std::vector<std::shared_ptr<WindowCtx>> windows;
+    {
+        std::lock_guard lock(g_windowsLock);
+        windows = g_windows;
+    }
+    for (auto& ctx : windows)
+        if (ctx->name == L"FullScreenPlayerWindow") FollowSideSoon(ctx);
+}
+
+Xaml::FrameworkElement FindClass(const Xaml::DependencyObject& node, std::wstring_view ending, int depth = 0) {
+    if (!node || depth > 60) return nullptr;
+    winrt::hstring clsName = winrt::get_class_name(node);
+    std::wstring_view cls = clsName;
+    if (cls.ends_with(ending)) return node.try_as<Xaml::FrameworkElement>();
+    if (cls.ends_with(L"LyricsHostView") || cls.ends_with(L"WebView2")) return nullptr;
+    int children = Xaml::Media::VisualTreeHelper::GetChildrenCount(node);
+    for (int i = 0; i < children; ++i)
+        if (auto found = FindClass(Xaml::Media::VisualTreeHelper::GetChild(node, i), ending, depth + 1)) return found;
+    return nullptr;
+}
+
+void UnhookSide(Side& side) {
+    try {
+        if (auto button = side.button.get()) {
+            if (side.enabledToken.value) button.IsEnabledChanged(side.enabledToken);
+            if (side.clickToken.value) button.Click(side.clickToken);
+        }
+        if (auto panes = side.panes.get(); panes && side.paneToken.value) panes.CurrentStateChanging(side.paneToken);
+    } catch (...) {
+    }
+    side.enabledToken = side.clickToken = side.paneToken = {};
+    side.player = nullptr;
+    side.button = nullptr;
+    side.panes = nullptr;
+    side.ours = side.open = side.wasOpen = false;
+}
+
+// Finds Apple's player, its Lyrics button and its layouts. False when any is missing (an
+// Apple Music update could rename them): then the layout is left to Apple.
+bool HookSide(WindowCtx& ctx) {
+    auto& side = ctx.side;
+    if (auto button = side.button.get(); button && button.XamlRoot() && side.player.get() && side.panes.get()) return true;
+    UnhookSide(side);
+    auto player = FindClass(ctx.window.Content(), L".FullScreenPlayerView").try_as<Xaml::Controls::Control>();
+    if (!player) return false;
+    // The only on/off button in this view; it has no name, and its label is translated.
+    auto button = FindClass(player, L".ToggleButton").try_as<Xaml::Controls::Primitives::ToggleButton>();
+    auto grid = FindNamed(player, L"MainGrid");
+    if (!button || !grid) return false;
+    Xaml::VisualStateGroup panes{nullptr};
+    for (auto group : Xaml::VisualStateManager::GetVisualStateGroups(grid))
+        for (auto state : group.States())
+            if (state.Name() == kSideOpen) panes = group;
+    if (!panes) return false;
+    side.player = winrt::make_weak(player);
+    side.button = winrt::make_weak(button);
+    side.panes = winrt::make_weak(panes);
+    auto soon = [weak = ctx.weak_from_this()](auto&&...) {
+        if (!g_stopping) FollowSideSoon(weak.lock());
+    };
+    side.enabledToken = button.IsEnabledChanged(soon);
+    side.clickToken = button.Click(soon);
+    auto now = panes.CurrentState();
+    side.open = now && now.Name() == kSideOpen;
+    side.movedAt = NowMs();
+    // "Changing" comes as a slide starts. CurrentState still names the old layout until the
+    // slide ends, so the new one is noted here, and ours can take over before Apple's is seen.
+    side.paneToken = panes.CurrentStateChanging([weak = ctx.weak_from_this()](auto&&, Xaml::VisualStateChangedEventArgs const& args) {
+        auto ctx = g_stopping ? nullptr : weak.lock();
+        if (!ctx) return;
+        auto next = args.NewState();
+        ctx->side.open = next && next.Name() == kSideOpen;
+        ctx->side.movedAt = NowMs();
+        FollowSideSoon(ctx);
+    });
+    return true;
+}
+
+void SetSide(Side& side, bool open) {
+    if (side.open != open)
+        if (auto player = side.player.get())
+            Xaml::VisualStateManager::GoToState(player, open ? kSideOpen : kSideShut, true);
+    side.wasOpen = open;
+}
+
+// Which of Apple's own notices ("unavailable", "loading", "play a song") is up, if any.
+enum class AppleLyrics { Has, None, Waiting };
+AppleLyrics AppleState(const WindowCtx& ctx) {
+    auto shown = [&](const wchar_t* name) {
+        for (auto& slot : ctx.slots)
+            if (auto view = slot.lyricsView.get())
+                if (auto text = FindNamed(view, name); text && text.Visibility() == Xaml::Visibility::Visible) return true;
+        return false;
+    };
+    if (shown(L"NotAvailableTextBlock")) return AppleLyrics::None;
+    if (shown(L"LoadingTextBlock") || shown(L"UnloadedTextBlock")) return AppleLyrics::Waiting;
+    return AppleLyrics::Has;
+}
+
+// Runs every round, and right after Apple or the page changes something. Acts only while
+// Apple has no lyrics for the song. The button stays pressed in (IsChecked) through such
+// songs, so it still says whether the user wants the lyrics side.
+void FollowSide(WindowCtx& ctx) {
+    if (ctx.name != L"FullScreenPlayerWindow" || ctx.slots.empty() || !HookSide(ctx)) return;
+    auto& side = ctx.side;
+    auto button = side.button.get();
+    // Well after any slide, Windows' own answer is right: use it, in case a slide was already
+    // under way when we hooked in.
+    if (auto panes = side.panes.get(); panes && NowMs() - side.movedAt > 1000) {
+        auto now = panes.CurrentState();
+        side.open = now && now.Name() == kSideOpen;
+    }
+    auto apple = AppleState(ctx);
+    if (button.IsEnabled() && (!side.ours || apple == AppleLyrics::Has)) {
+        side.ours = false;  // Apple's lyrics, Apple's layout
+        side.wasOpen = side.open;
+        return;
+    }
+    std::wstring status;
+    if (auto view = ctx.slots.front().view.get())
+        status = winrt::unbox_value_or<winrt::hstring>(view.Tag(), L"");
+    auto checked = button.IsChecked();
+    bool wanted = checked && checked.Value();
+    if (status == L"ready") {
+        if (!button.IsEnabled()) {
+            button.IsEnabled(true);
+            side.ours = true;
+            Log(L"full screen: Apple has no lyrics for this song, showing ours");
+        }
+        SetSide(side, wanted);
+    } else if (status == L"loading") {
+        // Between songs: keep the side as it was, so it does not shut and open again.
+        SetSide(side, wanted && side.wasOpen);
+    } else {
+        if (side.ours && apple == AppleLyrics::None) {
+            button.IsEnabled(false);
+            side.ours = false;
+        }
+        SetSide(side, false);
+    }
+}
+
+// Leaves the layout the way Apple would have it.
+void RestoreSide(WindowCtx& ctx) {
+    auto& side = ctx.side;
+    try {
+        auto button = side.button.get();
+        if (button && button.XamlRoot() && side.ours && AppleState(ctx) == AppleLyrics::None) {
+            button.IsEnabled(false);
+            SetSide(side, false);
+        }
+    } catch (...) {
+    }
+    UnhookSide(side);
+}
+
 // Takes everything of ours out of the window: web views closed, line notices unsubscribed,
 // Apple's lyrics shown again. Safe to run more than once.
 void Detach(WindowCtx& ctx) {
+    RestoreSide(ctx);
     for (auto& slot : ctx.slots) Release(slot);
     bool had = !ctx.slots.empty() || ctx.spare;
     ctx.slots.clear();
@@ -867,6 +1085,7 @@ void Round(WindowCtx& ctx) {
     double start = NowMs();
     try {
         Attach(ctx);
+        FollowSide(ctx);
         ctx.failures = 0;
     } catch (...) {
         std::wstring why = L"unknown";
@@ -1427,11 +1646,12 @@ struct AppleFiles {
     }
 
     std::wstring ListJson() {
-        // Newest first, at most 300: enough for every song played lately.
+        // Newest first. Windows keeps many hundreds; a low limit here hid lyrics of songs last
+        // opened weeks ago.
         std::vector<std::pair<const std::wstring*, const Entry*>> newest;
         for (auto& [path, entry] : files) newest.emplace_back(&path, &entry);
         std::sort(newest.begin(), newest.end(), [](auto& a, auto& b) { return a.second->written > b.second->written; });
-        if (newest.size() > 300) newest.resize(300);
+        if (newest.size() > 5000) newest.resize(5000);
         std::wstring json = L"[";
         for (auto& [path, entry] : newest) {
             if (json.size() > 1) json += L",";
