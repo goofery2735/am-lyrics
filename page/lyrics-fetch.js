@@ -538,6 +538,20 @@ window.AmlLyricsFetch = (() => {
     return rows;
   }
 
+  // The same song's titles in the Japanese, Korean and Taiwanese stores, for a song the
+  // home store shows in Latin letters. Empty when the store does not know the song.
+  async function originalTitles(title, artist, album, duration, signal) {
+    const found = await getJson(`https://itunes.apple.com/search?entity=song&limit=25&country=${q(region || "US")}&term=${q(title + " " + firstArtist(artist))}`, 5, signal);
+    const rows = (Array.isArray(found?.results) ? found.results : [])
+      .filter((r) => titleMatches(title, str(r, "trackName")) && artistMatches(artist, str(r, "artistName")))
+      .map((r) => ({ id: num(r, "trackId"), album: albumMatches(album, str(r, "collectionName")), off: duration > 0 ? Math.abs(num(r, "trackTimeMillis") / 1000 - duration) : 0 }))
+      .filter((r) => r.id > 0 && (r.album || r.off <= 4))
+      .sort((a, b) => b.album - a.album || a.off - b.off);
+    if (!rows.length) return [];
+    const answers = await Promise.all(["JP", "KR", "TW"].map((c) => getJson(`https://itunes.apple.com/lookup?id=${rows[0].id}&country=${c}`, 5, signal)));
+    return [...new Set(answers.map((d) => str(d?.results?.[0] ?? {}, "trackName")).filter((n) => n && !isLatinTitle(n)))];
+  }
+
   async function fromLrcRed(title, artist, album, duration, signal) {
     let pick = null;
     const length = duration > 0 ? `&duration=${seconds(duration)}` : "";
@@ -548,11 +562,18 @@ window.AmlLyricsFetch = (() => {
       pick = onAlbum.filter((r) => titleMatches(title, r.title))
         .sort((a, b) => (b.timing === TIMING.WORD) - (a.timing === TIMING.WORD)
           || (duration > 0 ? Math.abs(a.duration - duration) - Math.abs(b.duration - duration) : 0))[0] ?? null;
-      if (!pick && duration > 0) {
-        // Same album, same length to the second, title written in another script. Only
-        // across scripts: two English titles that merely share a length are different songs.
-        const sameLength = onAlbum.filter((r) => r.duration > 0 && Math.abs(r.duration - duration) <= 1.2 && isLatinTitle(title) !== isLatinTitle(r.title));
-        if (sameLength.length === 1) pick = sameLength[0];
+      const otherScript = pick ? [] : onAlbum.filter((r) => isLatinTitle(title) !== isLatinTitle(r.title));
+      if (otherScript.length) {
+        // The album is there, but its titles are written in another script ("Yoru ni kakeru"
+        // is listed as its Japanese title). The store knows the song under both.
+        const names = isLatinTitle(title) ? await originalTitles(title, artist, album, duration, signal) : [];
+        pick = otherScript.find((r) => names.some((n) => titleMatches(n, r.title))) ?? null;
+        if (!pick && !names.length && duration > 0) {
+          // Last resort: the length, only when a single song on the album comes close.
+          // "Yoru ni kakeru" (258 s, listed as 261) once took the lyrics of its 259 s neighbour.
+          const near = otherScript.filter((r) => r.duration > 0 && Math.abs(r.duration - duration) <= 5);
+          if (near.length === 1 && Math.abs(near[0].duration - duration) <= 1.2) pick = near[0];
+        }
       }
     }
     if (!pick) {
@@ -878,12 +899,15 @@ window.AmlLyricsFetch = (() => {
   const DISK = "aml.lyr.";
   const DISK_INDEX = "aml.lyr.index";
   const DISK_MAX = 60;
+  const MATCHER = 2; // raise when a matching fix makes saved lrc.red answers doubtful
 
   function readDisk(key) {
     try {
       const dto = JSON.parse(localStorage.getItem(DISK + key) || "null");
       if (!dto?.lines?.length) return null;
       if (dto.timing !== TIMING.WORD && Date.now() - (dto.savedAt || 0) > 7 * 86400000) return null;
+      // Older versions could save a song with its neighbour's lyrics: look those up again.
+      if (/lrc\.red/i.test(dto.source || "") && dto.matcher !== MATCHER) return null;
       return fixLiteralBreaks(dto);
     } catch (e) {
       return null;
@@ -916,6 +940,7 @@ window.AmlLyricsFetch = (() => {
     // Never lose timing detail. At equal detail the web lookup wins over the app's file.
     if (current && now < current.until && !preferLyrics(current.value, found)) return;
     found.savedAt = now;
+    found.matcher = MATCHER;
     if (memory.size > 200) memory.clear();
     memory.set(key, { until: now + (found.local ? 30000 : found.timing === TIMING.NONE ? 180000 : 21600000), value: found });
     if (found.timing !== TIMING.NONE) writeDisk(key, found);
