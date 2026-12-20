@@ -4,6 +4,8 @@ Lyrics for more songs inside Apple Music for Windows. It replaces the lyrics vie
 
 > **You need [Windhawk](https://windhawk.net/) for this to work.** It is a free tool for modding Windows programs, and am-lyrics runs through it. Get it from [windhawk.net](https://windhawk.net/) first, then follow [Install](#install).
 
+![am-lyrics in Apple Music's full-screen player: Japanese lyrics filling in as they are sung, with the romanised reading under each line](images/fullscreen.webp)
+
 ## How is it better than Apple Music's own lyrics?
 
 Apple Music's own lyrics are already good when Apple has them: words fill in as they are sung, the active line swells, background vocals and duets are shown, tapping a line jumps there, and some songs get a pronunciation line and translations. am-lyrics looks and behaves much the same, so on songs where Apple's lyrics are fine you will not see a big change. The differences:
