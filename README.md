@@ -19,6 +19,7 @@ Apple Music's own lyrics are already good when Apple has them: words fill in as 
 
 - **The lyric fill no longer jumps to the end of words.** In Apple's lyrics the highlight can skip ahead and finish a word early. Here it moves through each word letter by letter, for as long as the word is sung (on songs with word-by-word timing).
 - **Better blur than Apple's.** Lines that are not being sung are softly blurred, more the further they are from the current one, and everything turns sharp while you scroll.
+- **Rounder cover corners.** The cover in the full-screen player has slightly rounder corners.
 
 ### What it does not do (yet)
 

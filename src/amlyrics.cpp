@@ -43,11 +43,13 @@ __CRT_UUID_DECL(IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Hosting.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
@@ -280,6 +282,15 @@ struct Side {
     std::atomic<bool> queued{false};
 };
 
+// The full-screen player's cover, with rounder corners than Apple gives it (8 px at 800).
+struct RoundArt {
+    winrt::weak_ref<Xaml::FrameworkElement> art;         // Apple's ArtworkImage
+    winrt::weak_ref<Xaml::Controls::Border> outline;     // the thin line around it
+    Xaml::CornerRadius outlineWas{};
+    winrt::event_token sizeToken{};
+    bool gaveUp = false;  // it failed once: leave the cover alone
+};
+
 // One per Apple window (main, full-screen player, ...). Everything except the two flags is
 // touched only on that window's own UI thread.
 struct WindowCtx : std::enable_shared_from_this<WindowCtx> {
@@ -291,6 +302,7 @@ struct WindowCtx : std::enable_shared_from_this<WindowCtx> {
     // then). The next block reuses it, so the page keeps running instead of loading again.
     Xaml::Controls::WebView2 spare{nullptr};
     Side side;
+    RoundArt cover;
     size_t lastFound = 0;
     int failures = 0;    // attach rounds failed in a row
     int skipRounds = 0;  // rounds left to sit out after a failure
@@ -1058,10 +1070,74 @@ void RestoreSide(WindowCtx& ctx) {
     UnhookSide(side);
 }
 
+// Clips the cover to rounded corners and bends its outline to match. The radius grows with
+// the cover: 20 px on the 800 px cover of a 1440p screen.
+void ShapeCover(const Xaml::FrameworkElement& art, const Xaml::Controls::Border& outline) {
+    float width = static_cast<float>(art.ActualWidth()), height = static_cast<float>(art.ActualHeight());
+    if (width < 1 || height < 1) return;
+    float radius = std::max(8.0f, std::min(width, height) * 0.025f);
+    auto visual = Xaml::Hosting::ElementCompositionPreview::GetElementVisual(art);
+    winrt::Windows::Foundation::Numerics::float2 corner{radius, radius};
+    visual.Clip(visual.Compositor().CreateRectangleClip(0, 0, width, height, corner, corner, corner, corner));
+    if (outline) outline.CornerRadius({radius, radius, radius, radius});
+}
+
+// Gives the cover Apple's own corners back.
+void RestoreCover(RoundArt& cover) {
+    try {
+        if (auto art = cover.art.get()) {
+            if (cover.sizeToken.value) art.SizeChanged(cover.sizeToken);
+            Xaml::Hosting::ElementCompositionPreview::GetElementVisual(art).Clip(nullptr);
+        }
+        if (auto outline = cover.outline.get()) outline.CornerRadius(cover.outlineWas);
+    } catch (...) {
+    }
+    cover.sizeToken = {};
+    cover.art = nullptr;
+    cover.outline = nullptr;
+}
+
+// Never throws: a cover that cannot be rounded must not cost the lyrics.
+void RoundCover(WindowCtx& ctx) {
+    auto& cover = ctx.cover;
+    if (ctx.name != L"FullScreenPlayerWindow" || cover.gaveUp) return;
+    try {
+        if (auto art = cover.art.get(); art && art.XamlRoot()) return;
+        RestoreCover(cover);
+        auto content = ctx.window.Content();
+        auto art = content ? FindNamed(content, L"ActualArtwork") : nullptr;
+        if (!art || art.ActualWidth() < 1 || Xaml::Media::VisualTreeHelper::GetChildrenCount(art) == 0) return;
+        // ArtworkImage > AspectRatioGrid > Image, Border
+        Xaml::Controls::Border outline{nullptr};
+        auto grid = Xaml::Media::VisualTreeHelper::GetChild(art, 0);
+        int children = Xaml::Media::VisualTreeHelper::GetChildrenCount(grid);
+        for (int i = 0; i < children && !outline; ++i)
+            outline = Xaml::Media::VisualTreeHelper::GetChild(grid, i).try_as<Xaml::Controls::Border>();
+        cover.art = winrt::make_weak(art);
+        if (outline) {
+            cover.outlineWas = outline.CornerRadius();
+            cover.outline = winrt::make_weak(outline);
+        }
+        ShapeCover(art, outline);
+        cover.sizeToken = art.SizeChanged([weakArt = winrt::make_weak(art), weakLine = cover.outline](auto&&, auto&&) {
+            try {
+                if (auto element = weakArt.get()) ShapeCover(element, weakLine.get());
+            } catch (...) {
+            }
+        });
+        Log(ctx.name + L": cover corners rounded (outline was " + std::to_wstring(cover.outlineWas.TopLeft).substr(0, 4) + L")");
+    } catch (...) {
+        RestoreCover(cover);
+        cover.gaveUp = true;
+        Log(ctx.name + L": could not round the cover, leaving it as it is");
+    }
+}
+
 // Takes everything of ours out of the window: web views closed, line notices unsubscribed,
 // Apple's lyrics shown again. Safe to run more than once.
 void Detach(WindowCtx& ctx) {
     RestoreSide(ctx);
+    RestoreCover(ctx.cover);
     for (auto& slot : ctx.slots) Release(slot);
     bool had = !ctx.slots.empty() || ctx.spare;
     ctx.slots.clear();
@@ -1086,6 +1162,7 @@ void Round(WindowCtx& ctx) {
     try {
         Attach(ctx);
         FollowSide(ctx);
+        RoundCover(ctx);
         ctx.failures = 0;
     } catch (...) {
         std::wstring why = L"unknown";
