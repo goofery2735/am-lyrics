@@ -20,7 +20,7 @@ window.fetch = async (url, options) => {
   if (target.host === location.host) return realFetch(url, options);
   T.asked.push(target.href);
   const empty = { "lrc.red": { results: [] }, "lyricsplus.binimum.org": { results: [] }, "lrclib.net": [], "itunes.apple.com": { results: [] } };
-  const answer = T.sites[target.host] ? T.sites[target.host](target) : { json: empty[target.host] };
+  const answer = T.sites[target.host] ? await T.sites[target.host](target) : { json: empty[target.host] };
   if (answer === "offline") throw new TypeError("Failed to fetch");
   return new Response(answer.text ?? JSON.stringify(answer.json), { status: answer.status || 200 });
 };

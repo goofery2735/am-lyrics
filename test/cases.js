@@ -10,6 +10,7 @@
     for (const end = performance.now() + ms; performance.now() < end;) { if (check()) return; await new Promise((r) => setTimeout(r, 30)); }
     throw new Error("never happened: " + what);
   };
+  const $body = document.getElementById("lyricsBody");
   const get = (...args) => AmlLyricsFetch.get(...args);
   const text = (r) => r.lines.map((l) => l.text).join("|");
   const plus = (words, metadata, at = 10000) => () => ({ json: { type: "Word", metadata, lyrics: [{ time: at, duration: 2000, text: words, syllabus: [{ time: at, duration: 900, text: words }] }] } });
@@ -232,6 +233,49 @@
     if (Math.abs(r.lines[1].t - 16) > 0.11 || Math.abs(r.lines[1].words[0].t - r.lines[1].t) > 0.001) throw new Error(JSON.stringify(r.lines[1]));
     const again = await get("Song R", "X", "", 200);
     is(again.lines[1].t, r.lines[1].t, "not moved twice");
+  });
+  await test("Apple's lyrics saved during the first search show at once, with no \"no lyrics\" before", async () => {
+    const slowly = (json) => async () => { await new Promise((r) => setTimeout(r, 800)); return { json }; };
+    T.sites["lrc.red"] = slowly({ results: [] });
+    T.sites["lyricsplus.binimum.org"] = slowly({ results: [] });
+    T.sites["lrclib.net"] = slowly([]);
+    media("Song V", "X", 1, 200);
+    const start = performance.now();
+    await new Promise((r) => setTimeout(r, 400));
+    apple("777002", "Song V", "X", 200, "from Apple");
+    T.tell({ type: "appleFilesChanged" });
+    const seen = new Set();
+    await until("Apple's lyrics on the page", () => { seen.add(T.component.LYR.status); return T.component.LYR.data?.lines?.[0]?.text === "from Apple"; }, 12000);
+    const took = performance.now() - start;
+    if (took > 3500 || seen.has("none")) throw new Error(`after ${Math.round(took)} ms, seen ${[...seen]}`);
+  });
+  await test("Apple's own word-by-word lyrics are not looked up again", async () => {
+    await new Promise((r) => setTimeout(r, 300));
+    const looked = () => T.posted.filter((m) => m.type === "appleFiles").length;
+    const before = looked();
+    await new Promise((r) => setTimeout(r, 2600));
+    is(looked(), before, "lookups");
+  });
+  await test("nothing is drawn while paused, and it wakes up on play", async () => {
+    let frames = 0;
+    const real = window.requestAnimationFrame;
+    window.requestAnimationFrame = (f) => { frames++; return real(f); };
+    const count = async (ms) => { frames = 0; await new Promise((r) => setTimeout(r, ms)); return frames; };
+    try {
+      media("Song V", "X", 9, 200, "Paused");
+      // A last timing correction may still glide into place for about a second after a pause.
+      let since = performance.now();
+      await until("the drawing to stop", () => { if (!$body.classList.contains("resting")) since = performance.now(); return performance.now() - since > 700; }, 6000);
+      const paused = await count(1000);
+      media("Song V", "X", 9, 200);
+      await until("the drawing to start", () => !$body.classList.contains("resting"), 1500);
+      const playing = await count(1000);
+      if (paused > 8 || playing < 25) throw new Error(`${paused} frames paused, ${playing} playing`);
+    } finally { window.requestAnimationFrame = real; }
+  });
+  await test("a song with no lyrics anywhere still says so", async () => {
+    media("Song W", "X", 1, 200);
+    await until("no lyrics", () => T.component.LYR.status === "none", 6000);
   });
   await fetch("/results", { method: "POST", body: JSON.stringify(results) });
 })();

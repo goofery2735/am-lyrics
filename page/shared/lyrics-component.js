@@ -357,12 +357,16 @@ window.AmlLyricsComponent = function (env) {
     // Retry missing/fallback lyrics and accept more detailed timing. At equal
     // timing detail, keep successful remote lyrics over the Windows app's copy.
     let shown = null;
+    let asking = true, poked = false;
     const lookAgain = (attempt, delay) => {
       clearTimeout(LYR.recheck);
-      if (attempt >= 4) return;
+      if (attempt >= 5) return;
+      // Nothing beats Apple's own word-by-word lyrics for this very song: no more looking.
+      if (shown?.timing === TIMING.WORD && shown.source === "Apple Music" && !shown.local) return;
       LYR.recheck = setTimeout(async () => {
         if (seq !== LYR.seq || state.panel !== "lyrics") return;
         let next = null;
+        asking = true;
         try { next = await api(lyricsQuery(track, duration), "GET", undefined, 25000); } catch (e) { /* the next try may work */ }
         if (seq !== LYR.seq) return;
         if (preferLyricResult(shown, next)) {
@@ -372,13 +376,26 @@ window.AmlLyricsComponent = function (env) {
         } else if (next && !shown && LYR.status === "error") {
           showLyricsStatus("none");  // answered now, and there are none
         }
-        lookAgain(attempt + 1);
-      }, delay ?? [5000, 12000, 30000, 60000][attempt]);
+        answered(attempt + 1);
+      }, delay ?? [2000, 5000, 12000, 30000, 60000][attempt]);
     };
-    LYR.poke = () => { if (seq === LYR.seq) lookAgain(0, 700); };
+    // Something new to look at (Apple Music just saved a lyric file). While an answer is still
+    // on its way this is only noted, so that answer's own slower retry cannot replace it.
+    LYR.poke = () => {
+      if (seq !== LYR.seq) return;
+      if (asking) poked = true;
+      else lookAgain(0, 100);
+    };
+    const answered = (attempt) => {
+      asking = false;
+      const again = poked;
+      poked = false;
+      if (again) lookAgain(0, 100);
+      else lookAgain(attempt);
+    };
 
     const cached = LYR.cache.get(cacheKey);
-    if (cached) { shown = cached; setLyrics(cached); lookAgain(0); return; }
+    if (cached) { shown = cached; setLyrics(cached); answered(0); return; }
     showLyricsStatus("loading");
     try {
       const data = await api(lyricsQuery(track, duration), "GET", undefined, 25000);
@@ -388,13 +405,17 @@ window.AmlLyricsComponent = function (env) {
         remember(data);
         setLyrics(data);
       } else {
-        showLyricsStatus("none");
+        // Apple's own lyrics can arrive a moment after the websites' "nothing": keep looking
+        // busy that long before saying there are none.
+        setTimeout(() => {
+          if (seq === LYR.seq && !shown && LYR.status === "loading") showLyricsStatus("none");
+        }, 2500);
       }
-      lookAgain(0);
+      answered(0);
     } catch (e) {
       if (seq !== LYR.seq) return;
       showLyricsStatus("error");
-      lookAgain(0);
+      answered(0);
     }
   }
 
@@ -853,10 +874,10 @@ window.AmlLyricsComponent = function (env) {
   }
 
   // The mod's page stamps itself on <html>; the Remote's own number is raised by hand.
-  const ROMAN_WORKER_V = document.documentElement.dataset.v || "20261222c";
+  const ROMAN_WORKER_V = document.documentElement.dataset.v || "20261222d";
   // Loading the Japanese dictionary takes a moment, so inside Apple Music the worker stays for
   // the next songs. Phones and browsers get the memory back at once.
-  const ROMAN_KEEP_MS = EMBED ? 180000 : 0;
+  const ROMAN_KEEP_MS = EMBED ? 45000 : 0;
 
   function restRomanizationWorker() {
     clearTimeout(LYR.romanIdle);
@@ -1733,7 +1754,22 @@ window.AmlLyricsComponent = function (env) {
       else if (LYR.windowDue && !LYR.moving.size && !LYR.browsing) windowLyricRows(LYR.anchor, true);
       noteLyricFrame(now, performance.now() - work0);
     }
+    if (restLyrics()) return;
     LYR.raf = requestAnimationFrame(lyricFrame);
+  }
+
+  // Inside Apple Music nothing is drawn while nothing can change: the song is paused and every
+  // glide is over, or the lyrics have no timing. The page's four beats a second start the loop
+  // again (syncLyrics), so a resume, a seek or a scroll is picked up at once.
+  function restLyrics() {
+    const own = LYR.clock;
+    const rest = EMBED && (!LYR.timed || (!(own.valid ? own.playing : state.clock.playing)
+      && !state.seeking && !state.pendingSeek && !LYR.moving.size && !LYR.looks.size && !LYR.blurQueue.size
+      && !LYR.windowDue && !LYR.slide.x && !LYR.slide.v && !LYR.browsing));
+    const body = $("lyricsBody");
+    if (body.classList.contains("resting") !== rest) body.classList.toggle("resting", rest);
+    if (rest) LYF.since = 0;  // the gaps between beats are no late frames
+    return rest;
   }
 
   // Frame probe (finds choppy slow-word fills on the iPad): every 10 s with
@@ -1750,6 +1786,7 @@ window.AmlLyricsComponent = function (env) {
     if (gap > 24) LYF.late++;
     if (LYR.moving.size) { LYF.glide++; if (gap > 24) LYF.glideLate++; }
     if (now - LYF.since < 10000) return;
+    if (EMBED && !LYF.late) { LYF.since = 0; return; }  // smooth: nothing to report
     const sorted = (a) => a.slice().sort((x, y) => x - y);
     const g = sorted(LYF.gaps), w = sorted(LYF.work), d = sorted(LYF.delays);
     const q = (a, f) => a[Math.min(a.length - 1, Math.floor(a.length * f))].toFixed(1);

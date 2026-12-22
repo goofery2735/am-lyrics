@@ -319,6 +319,8 @@ struct WindowCtx : std::enable_shared_from_this<WindowCtx> {
     // then). The next block reuses it, so the page keeps running instead of loading again.
     Xaml::Controls::WebView2 spare{nullptr};
     std::shared_ptr<PageState> sparePage;
+    double spareAt = 0;    // NowMs, when it was set aside
+    double searchAt = 0;   // NowMs: the window is not searched for Apple's lyrics before then
     int pageFailures = 0;  // pages that failed in a row
     double coverAt = 0;    // NowMs: Apple's lyrics are left alone until then after a failure
     Side side;
@@ -653,6 +655,16 @@ winrt::fire_and_forget InitView(Xaml::Controls::WebView2 view, std::shared_ptr<P
         settings.AreDefaultContextMenusEnabled(false);
         settings.IsZoomControlEnabled(false);
         settings.IsStatusBarEnabled(false);
+        // Every update leaves the last page's files in the browser's cache. All of it is on this
+        // PC already, so it is emptied once each time the mod starts. Saved lyrics stay.
+        static bool emptied = false;
+        if (!std::exchange(emptied, true)) {
+            try {
+                if (auto more = core.try_as<Core::ICoreWebView2_13>())
+                    more.Profile().ClearBrowsingDataAsync(Core::CoreWebView2BrowsingDataKinds::DiskCache);
+            } catch (...) {
+            }
+        }
         view.Source(winrt::Windows::Foundation::Uri(kPageUrl));
         Log(L"web view ready");
     } catch (const winrt::hresult_error& error) {
@@ -952,6 +964,7 @@ void WatchLines(Slot& slot) {
     Log(L"following " + std::to_wstring(slot.lines.size()) + L" Apple lyric lines for timing");
 }
 
+constexpr double kSpareKeepMs = 120000;
 constexpr double kPageStartMs = 20000;  // a page that has not said hello by then has failed
 
 void RestoreSide(WindowCtx& ctx);
@@ -988,11 +1001,24 @@ void Attach(WindowCtx& ctx) {
         } else if (view && !ctx.spare && slot.page->ready && !slot.page->failed) {
             ctx.spare = view;  // keep it for the block Apple builds next
             ctx.sparePage = std::exchange(slot.page, nullptr);
+            ctx.spareAt = NowMs();
             slot.view = nullptr;
         }
         Release(slot);
         ctx.slots.erase(ctx.slots.begin() + i);
     }
+    // The lyrics have been closed for a while: give the page's memory back. Opening them again
+    // loads a new page.
+    if (ctx.spare && NowMs() - ctx.spareAt > kSpareKeepMs) {
+        Log(ctx.name + L": lyrics closed for a while, web view let go");
+        CloseView(ctx.spare, ctx.sparePage);
+        ctx.spare = nullptr;
+        ctx.sparePage = nullptr;
+    }
+    // Searching the whole window takes this thread many milliseconds. With the lyrics covered
+    // already a new block is rare, so look for one less often.
+    if (!ctx.slots.empty() && NowMs() < ctx.searchAt) return;
+    ctx.searchAt = NowMs() + 3000;
     std::vector<Xaml::FrameworkElement> found;
     int visited = 0;
     if (auto content = ctx.window.Content()) CollectLyricsViews(content, found, visited);
@@ -1838,7 +1864,7 @@ struct AppleFiles {
         }
     }
 
-    void Walk(const std::wstring& folder, std::map<std::wstring, Entry>& out, int depth) {
+    void Walk(const std::wstring& folder, std::map<std::wstring, Entry>& out, std::map<std::wstring, FILETIME>& seen, int depth) {
         if (depth > 6) return;
         WIN32_FIND_DATAW found;
         HANDLE search = FindFirstFileExW((folder + L"\\*").c_str(), FindExInfoBasic, &found, FindExSearchNameMatch, nullptr,
@@ -1849,12 +1875,13 @@ struct AppleFiles {
             if (name == L"." || name == L"..") continue;
             std::wstring path = folder + L"\\" + name;
             if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if (!(found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) Walk(path, out, depth + 1);
+                if (!(found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) Walk(path, out, seen, depth + 1);
                 continue;
             }
             std::wstring lower = Lower(name);
             if (lower.find(L"lyrics") == std::wstring::npos || !lower.ends_with(L".json")) continue;
             ULONGLONG ticks = (static_cast<ULONGLONG>(found.ftLastWriteTime.dwHighDateTime) << 32) | found.ftLastWriteTime.dwLowDateTime;
+            seen[path] = found.ftLastWriteTime;
             auto known = stamps.find(path);
             auto old = files.find(path);
             if (known != stamps.end() && CompareFileTime(&known->second, &found.ftLastWriteTime) == 0 && old != files.end()) {
@@ -1876,8 +1903,9 @@ struct AppleFiles {
         if (!FindRoot()) return false;
         listedAt = NowMs();
         std::map<std::wstring, Entry> out;
-        Walk(root, out, 0);
-        std::erase_if(stamps, [&](const auto& pair) { return GetFileAttributesW(pair.first.c_str()) == INVALID_FILE_ATTRIBUTES; });
+        std::map<std::wstring, FILETIME> seen;
+        Walk(root, out, seen, 0);
+        std::erase_if(stamps, [&](const auto& pair) { return !seen.contains(pair.first); });
         bool changed = out.size() != files.size();
         for (auto it = out.begin(), old = files.begin(); !changed && it != out.end(); ++it, ++old)
             changed = it->first != old->first || it->second.written != old->second.written;
