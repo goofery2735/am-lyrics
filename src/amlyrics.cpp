@@ -286,7 +286,7 @@ struct Slot {
 };
 
 // The full-screen player's layout. Apple shuts its lyrics side and greys the Lyrics button
-// out for a song it has no lyrics for; FollowSide opens them when our page has some.
+// out for a song it has no lyrics for; FollowSide opens them for our page's lyrics or notice.
 struct Side {
     winrt::weak_ref<Xaml::Controls::Control> player;  // Apple's FullScreenPlayerView
     winrt::weak_ref<Xaml::Controls::Primitives::ToggleButton> button;
@@ -1151,11 +1151,13 @@ void FollowSide(WindowCtx& ctx) {
         status = winrt::unbox_value_or<winrt::hstring>(view.Tag(), L"");
     auto checked = button.IsChecked();
     bool wanted = checked && checked.Value();
-    if (status == L"ready") {
+    // "none" and "error" have a notice to show (no lyrics, or could not get them), so the side
+    // opens for those too. Only "idle" (no song) or a silent page leaves it shut.
+    if (status == L"ready" || status == L"none" || status == L"error") {
         if (!button.IsEnabled()) {
             button.IsEnabled(true);
             side.ours = true;
-            Log(L"full screen: Apple has no lyrics for this song, showing ours");
+            Log(std::wstring(L"full screen: Apple has no lyrics for this song, showing ") + std::wstring(status == L"ready" ? L"ours" : L"our notice"));
         }
         SetSide(side, wanted);
     } else if (status == L"loading") {
