@@ -208,7 +208,9 @@ window.AmlLyricsComponent = function (env) {
     if (index !== lastIndex + 1) APPLE_SYNC.jump = { index, t: best.t, at, key: LYR.key, how: tapped ? "tapped here" : "jump from elsewhere" };
     APPLE_SYNC.last = best;
     APPLE_SYNC.lastAt = at;
-    APPLE_SYNC.shift = best.t - raw;
+    // Without the Earlier/Later adjustment, which is already in raw: measured against it, the
+    // shift took the adjustment straight back out at the next line.
+    APPLE_SYNC.shift = best.t - (raw - LYR.offset);
     APPLE_SYNC.key = LYR.key;
     APPLE_SYNC.rev = LYR.clock.rev;
     if (APPLE_SYNC.lines++ % 10 === 0) RLOG.add("lyrics", `apple clock shift ${APPLE_SYNC.shift.toFixed(3)}s`);
@@ -821,7 +823,7 @@ window.AmlLyricsComponent = function (env) {
   }
 
   // The mod's page stamps itself on <html>; the Remote's own number is raised by hand.
-  const ROMAN_WORKER_V = document.documentElement.dataset.v || "20261222a";
+  const ROMAN_WORKER_V = document.documentElement.dataset.v || "20261222b";
   // Loading the Japanese dictionary takes a moment, so inside Apple Music the worker stays for
   // the next songs. Phones and browsers get the memory back at once.
   const ROMAN_KEEP_MS = EMBED ? 180000 : 0;

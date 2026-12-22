@@ -24,3 +24,6 @@ window.fetch = async (url, options) => {
   if (answer === "offline") throw new TypeError("Failed to fetch");
   return new Response(answer.text ?? JSON.stringify(answer.json), { status: answer.status || 200 });
 };
+// Keeps hold of the lyrics component, so a test can ask it for its clock.
+let makeComponent;
+Object.defineProperty(window, "AmlLyricsComponent", { configurable: true, set(make) { makeComponent = (env) => (T.component = make(env)); }, get: () => makeComponent });

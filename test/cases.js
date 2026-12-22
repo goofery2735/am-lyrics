@@ -27,6 +27,17 @@
     T.sites["lyricsplus.binimum.org"] = plus("wrong", { title: "Hello", artist: "Lionel Richie" });
     is((await get("Hello", "Adele", "", 295)).timing, "none", "timing");
   });
+  await test("a name inside another name is not the same artist", async () => {
+    T.sites["lyricsplus.binimum.org"] = plus("wrong", { title: "Hello6", artist: "Eve" });
+    is((await get("Hello6", "Steve Lacy", "", 295)).timing, "none", "timing");
+  });
+  await test("the same artist spelled or credited differently is accepted", async () => {
+    const pairs = [["AC/DC", "ACDC"], ["Eve", "Eve & Gwen Stefani"], ["NewJeans", "New Jeans"], ["Tyler, The Creator", "Tyler"], ["宇多田ヒカル", "宇多田ヒカル Utada"]];
+    for (const [i, [mine, theirs]] of pairs.entries()) {
+      T.sites["lyricsplus.binimum.org"] = plus("right", { title: "Hello7" + i, artist: theirs });
+      is(text(await get("Hello7" + i, mine, "", 295)), "right", mine);
+    }
+  });
   await test("same title, no artist given, other length: refused", async () => {
     T.sites["lyricsplus.binimum.org"] = plus("wrong", { title: "Hello2", totalDuration: "4:11.0" });
     is((await get("Hello2", "Adele", "", 295)).timing, "none", "timing");
@@ -115,6 +126,18 @@
     await until("error text", () => state().includes("Couldn't get the lyrics"));
     T.sites = { "lrc.red": lrcRed([{ title: "Song K", artist: "X", duration: 200, ttml: ttml("recovered") }]) };
     await until("lyrics", () => body().includes("recovered"), 12000);
+  });
+  await test("Earlier/Later stays in place when Apple reports the next line", async () => {
+    localStorage.setItem("amr.lyricsOffset", "0.5");
+    try {
+      T.sites["lrc.red"] = lrcRed([{ title: "Song Off", artist: "X", duration: 200, ttml: ttml("one") }]);
+      media("Song Off", "X", 10, 200, "Paused");
+      await until("lyrics", () => body().includes("0.5s earlier"));
+      const before = T.component.lyricPosition(performance.now());
+      T.tell({ type: "appleLine", text: "one" });
+      const after = T.component.lyricPosition(performance.now());
+      if (Math.abs(after - 10.5) > 0.2) throw new Error(`the line starts at 10 s, set 0.5 s earlier: got ${after} (before ${before})`);
+    } finally { localStorage.removeItem("amr.lyricsOffset"); }
   });
   await test("a seek Apple refuses does not leave the lyrics at the tapped line", async () => {
     T.sites["lrclib.net"] = lrclib([{ trackName: "Song L", artistName: "X", duration: 200, syncedLyrics: "[00:10.00]one\n[02:30.00]far away" }]);

@@ -70,12 +70,25 @@ window.AmlLyricsFetch = (() => {
     return c.length > 0 && c === d;
   }
 
+  // True when one name sits inside the other as whole words: "Eve" is in "Eve & Gwen Stefani" but not
+  // in "Steve Lacy". Spacing and dots may differ ("AC/DC", "ACDC"). Chinese, Japanese and Korean
+  // names have no spaces to go by, so there any overlap counts.
+  function nameInside(whole, part) {
+    const wanted = norm(part);
+    if (!wanted) return false;
+    if (/[\u1100-\u11ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(wanted)) return norm(whole).includes(wanted);
+    const words = String(whole ?? "").split(/[^\p{L}\p{N}]+/u).map(norm).filter(Boolean);
+    for (let i = 0; i < words.length; i++) {
+      let run = "";
+      for (let j = i; j < words.length && run.length < wanted.length; j++) run += words[j];
+      if (run === wanted) return true;
+    }
+    return false;
+  }
+
   function artistMatches(want, got) {
-    const a = norm(want), b = norm(got);
-    if (!a || !b) return true;
-    if (a.includes(b) || b.includes(a)) return true;
-    const first = norm(firstArtist(want));
-    return first.length > 1 && b.includes(first);
+    if (!norm(want) || !norm(got) || norm(want) === norm(got)) return true;
+    return nameInside(want, got) || nameInside(got, want) || nameInside(got, firstArtist(want));
   }
 
   // A different cut of the same song (live, acoustic, extended) has different timing.
