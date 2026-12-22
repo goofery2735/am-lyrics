@@ -33,7 +33,7 @@ window.AmlLyricsFetch = (() => {
 
   // "Song (feat. Someone) [Remastered]" -> "Song": other catalogues word these extras differently.
   function baseTitle(title) {
-    let s = title.replace(/\s*[([][^)\]]*(feat|ft\.|with |remaster|version|edit|explicit|clean|bonus|deluxe)[^)\]]*[)\]]/gi, "");
+    let s = title.replace(/\s*[([][^)\]]*\b(?:feat|featuring|ft|with|remaster(?:ed)?|version|ver|edit|explicit|clean|bonus|deluxe)\b[^)\]]*[)\]]/gi, "");
     s = s.replace(/\s+[([]?(feat\.?|ft\.)\s.*$/i, "");
     return s.trim().length > 0 ? s.trim() : title;
   }
@@ -80,6 +80,32 @@ window.AmlLyricsFetch = (() => {
 
   // A different cut of the same song (live, acoustic, extended) has different timing.
   const durationMatches = (want, got) => want <= 0 || got <= 0 || Math.abs(want - got) <= 3.5;
+  // What the extras in a title say about the recording: "Song (Acoustic Version)" -> acoustic.
+  const CUTS = ["live", "acoustic", "unplugged", "remix", "instrumental", "karaoke", "demo", "extended", "sped up", "slowed",
+    "nightcore", "piano", "orchestral", "stripped", "radio edit", "taylor's version"];
+  const LANGUAGES = ["japanese", "korean", "english", "chinese", "mandarin", "cantonese", "spanish", "french", "german", "italian", "portuguese"];
+  function extras(title, words) {
+    const parts = [...String(title || "").toLowerCase().replace(/\u2019/g, "'").matchAll(/[([]([^)\]]*)[)\]]|\s-\s(.*)$/g)].map((m) => m[1] ?? m[2]).join(" | ");
+    return words.filter((word) => new RegExp(`\\b${word}\\b`).test(parts)).join();
+  }
+  // "Song (Japanese Version)" and "Song" have different words, not just different timing.
+  const sameLanguage = (want, got) => extras(want, LANGUAGES) === extras(got, LANGUAGES);
+  // True when the timing cannot be trusted: the lengths are far apart, or the titles name
+  // different recordings and the lengths do not say otherwise.
+  function otherCut(wantTitle, wantLength, gotTitle, gotLength) {
+    const known = wantLength > 0 && gotLength > 0;
+    if (known && durationMatches(wantLength, gotLength)) return false;
+    return extras(wantTitle, CUTS) !== extras(gotTitle, CUTS) || (known && Math.abs(wantLength - gotLength) > 12);
+  }
+  // The words of another recording of the song are still right; its timing is not.
+  function untime(dto) {
+    if (!dto || dto.timing === TIMING.NONE) return dto;
+    dto.timing = TIMING.PLAIN;
+    dto.duet = false;
+    dto.lines = dto.lines.filter((l) => l.text)
+      .map((l) => (l.rom?.text ? { t: 0, e: 0, text: l.text, rom: { t: 0, e: 0, text: l.rom.text } } : { t: 0, e: 0, text: l.text }));
+    return dto;
+  }
   const albumKey = (album) => norm(albumBase(album));
   function albumMatches(want, got) {
     const a = albumKey(want), b = albumKey(got);
@@ -214,6 +240,7 @@ window.AmlLyricsFetch = (() => {
     }
 
     const dto = { timing: TIMING.NONE, duet: false, local: false, lines: [] };
+    if (lang(doc.documentElement)) dto.language = lang(doc.documentElement);
     let anyWords = false, anyTimed = false;
     const plain = [];
     for (const p of doc.getElementsByTagNameNS(TT, "p")) {
@@ -493,33 +520,43 @@ window.AmlLyricsFetch = (() => {
     if (!!candidate.local !== !!current.local) return !candidate.local;
     return quality(candidate) > quality(current);
   }
+  // The same words at the same times: not worth swapping one for the other mid-song.
+  function sameLyrics(a, b) {
+    if (a.timing !== b.timing || !a.lines.length || !b.lines.length) return false;
+    const words = (dto) => norm(dto.lines.map((l) => l.text).join(""));
+    const near = (x, y) => Math.abs(x.t - y.t) < 0.5;
+    return near(a.lines[0], b.lines[0]) && near(a.lines[a.lines.length - 1], b.lines[b.lines.length - 1]) && words(a) === words(b);
+  }
 
   // ------------------------------------------------------------------ web plumbing
 
   const str = (o, name) => (o && typeof o === "object" && typeof o[name] === "string" ? o[name] : "");
   const num = (o, name) => (o && typeof o === "object" && typeof o[name] === "number" ? o[name] : 0);
 
+  // null: the site answered and has nothing. Throws when it gave no proper answer (offline,
+  // too slow, broken, too many requests), so that is never mistaken for "no lyrics exist".
   async function getText(url, timeoutSeconds = 10, signal) {
     const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
+    const host = new URL(url).host;
+    let response, text;
     try {
-      const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, credentials: "omit" });
-      if (!response.ok) return null;
-      const text = await response.text();
-      // Lyrics are small. Anything huge is not lyrics.
-      return text.length > 2000000 ? null : text;
+      response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, credentials: "omit" });
+      text = response.ok ? await response.text() : "";
     } catch (e) {
-      return null;
+      throw new Error(`${host} did not answer (${e.name})`);
     }
+    if (response.status >= 500 || [403, 408, 429].includes(response.status)) throw new Error(`${host} answered ${response.status}`);
+    // Lyrics are small. Anything huge is not lyrics.
+    return response.ok && text.length <= 2000000 ? text : null;
   }
 
   async function getJson(url, timeoutSeconds = 10, signal) {
     const text = await getText(url, timeoutSeconds, signal);
     if (text === null) return null;
-    try { return JSON.parse(text); } catch (e) {
-      log(`lyrics: JSON from ${new URL(url).host} was unreadable`);
-      return null;
-    }
+    try { return JSON.parse(text); } catch (e) { throw new Error(`the answer from ${new URL(url).host} was unreadable`); }
   }
+  // For extra help only: without it the lookup goes on.
+  const tryJson = (...args) => getJson(...args).catch((e) => { log("lyrics: " + e.message); return null; });
 
   const q = encodeURIComponent;
   const seconds = (duration) => String(Math.round(duration));
@@ -541,14 +578,14 @@ window.AmlLyricsFetch = (() => {
   // The same song's titles in the Japanese, Korean and Taiwanese stores, for a song the
   // home store shows in Latin letters. Empty when the store does not know the song.
   async function originalTitles(title, artist, album, duration, signal) {
-    const found = await getJson(`https://itunes.apple.com/search?entity=song&limit=25&country=${q(region || "US")}&term=${q(title + " " + firstArtist(artist))}`, 5, signal);
+    const found = await tryJson(`https://itunes.apple.com/search?entity=song&limit=25&country=${q(region || "US")}&term=${q(title + " " + firstArtist(artist))}`, 5, signal);
     const rows = (Array.isArray(found?.results) ? found.results : [])
       .filter((r) => titleMatches(title, str(r, "trackName")) && artistMatches(artist, str(r, "artistName")))
       .map((r) => ({ id: num(r, "trackId"), album: albumMatches(album, str(r, "collectionName")), off: duration > 0 ? Math.abs(num(r, "trackTimeMillis") / 1000 - duration) : 0 }))
       .filter((r) => r.id > 0 && (r.album || r.off <= 4))
       .sort((a, b) => b.album - a.album || a.off - b.off);
     if (!rows.length) return [];
-    const answers = await Promise.all(["JP", "KR", "TW"].map((c) => getJson(`https://itunes.apple.com/lookup?id=${rows[0].id}&country=${c}`, 5, signal)));
+    const answers = await Promise.all(["JP", "KR", "TW"].map((c) => tryJson(`https://itunes.apple.com/lookup?id=${rows[0].id}&country=${c}`, 5, signal)));
     return [...new Set(answers.map((d) => str(d?.results?.[0] ?? {}, "trackName")).filter((n) => n && !isLatinTitle(n)))];
   }
 
@@ -559,8 +596,9 @@ window.AmlLyricsFetch = (() => {
     if (album) {
       const onAlbum = (await askLrcRed(`artist=${q(firstArtist(artist))}&album=${q(album)}${length}`, signal))
         .filter((r) => albumMatches(album, r.album) && artistMatches(artist, r.artist));
-      pick = onAlbum.filter((r) => titleMatches(title, r.title))
-        .sort((a, b) => (b.timing === TIMING.WORD) - (a.timing === TIMING.WORD)
+      const cut = (r) => otherCut(title, duration, r.title, r.duration);
+      pick = onAlbum.filter((r) => titleMatches(title, r.title) && sameLanguage(title, r.title))
+        .sort((a, b) => cut(a) - cut(b) || (b.timing === TIMING.WORD) - (a.timing === TIMING.WORD)
           || (duration > 0 ? Math.abs(a.duration - duration) - Math.abs(b.duration - duration) : 0))[0] ?? null;
       const otherScript = pick ? [] : onAlbum.filter((r) => isLatinTitle(title) !== isLatinTitle(r.title));
       if (otherScript.length) {
@@ -581,11 +619,11 @@ window.AmlLyricsFetch = (() => {
       const loose = [baseTitle(title), firstArtist(artist)];
       if (loose[0] !== title || loose[1] !== artist) attempts.push(loose);
       for (const [askTitle, askArtist] of attempts) {
-        let bestScore = -1;
+        let bestScore = -Infinity;
         for (const row of await askLrcRed(`track=${q(askTitle)}&artist=${q(askArtist)}${length}`, signal)) {
-          if (!titleMatches(title, row.title) || !artistMatches(artist, row.artist)) continue;
-          // The length picks between cuts of the same song, but it cannot veto.
-          const score = (row.timing === TIMING.WORD ? 10 : 0) + (norm(row.title) === norm(title) ? 4 : 0)
+          if (!titleMatches(title, row.title) || !artistMatches(artist, row.artist) || !sameLanguage(title, row.title)) continue;
+          // Another recording comes last: only its words can be used (see untime).
+          const score = (otherCut(title, duration, row.title, row.duration) ? -50 : 0) + (row.timing === TIMING.WORD ? 10 : 0) + (norm(row.title) === norm(title) ? 4 : 0)
             + (albumMatches(album, row.album) ? 15 : 0)
             + (duration > 0 && row.duration > 0 && durationMatches(duration, row.duration) ? 20 + 3.5 - Math.abs(duration - row.duration) : 0);
           if (score > bestScore) { bestScore = score; pick = row; }
@@ -595,8 +633,10 @@ window.AmlLyricsFetch = (() => {
     }
     if (!pick) return null;
     const parsed = parseTtml(await getText(pick.url, 10, signal));
-    if (parsed) parsed.source = "Apple Music (lrc.red)";
-    return parsed;
+    if (!parsed) return null;
+    parsed.source = "Apple Music (lrc.red)";
+    // A title in another script says nothing about the cut, so only its length counts then.
+    return otherCut(title, duration, titleMatches(title, pick.title) ? pick.title : title, pick.duration) ? untime(parsed) : parsed;
   }
 
   // ------------------------------------------------------------------ LyricsPlus (Apple, Musixmatch)
@@ -609,7 +649,18 @@ window.AmlLyricsFetch = (() => {
     if (!doc || !Array.isArray(doc.lyrics)) return null;
     const meta = doc.metadata && typeof doc.metadata === "object" ? doc.metadata : null;
     // This service answers with its closest guess, so check it is the same song.
-    if (meta && str(meta, "title") && !titleMatches(title, str(meta, "title"))) return null;
+    const gotTitle = str(meta, "title");
+    if (gotTitle && (!titleMatches(title, gotTitle) || !sameLanguage(title, gotTitle))) return null;
+    const names = Array.isArray(meta?.artists) ? meta.artists.map((a) => (typeof a === "string" ? a : str(a, "name"))).join(", ") : str(meta, "artist");
+    if (names && !artistMatches(artist, names)) return null;
+    // It does not always say who sings or how long the song is. A line starting after our song
+    // has ended also gives another song away.
+    const total = meta?.totalDuration;
+    const gotLength = typeof total === "number" ? (total > 10000 ? total / 1000 : total) : parseTime(total) || 0;
+    const lastStart = doc.lyrics.reduce((last, row) => Math.max(last, num(row, "time") / 1000), 0);
+    if (duration > 0 && lastStart > duration + 3) return null;
+    // Same title but no proof of the artist, and the length is off: more likely another song.
+    if (!names && duration > 0 && gotLength > 0 && !durationMatches(duration, gotLength)) return null;
     const persons = new Set();
     if (meta?.agents && typeof meta.agents === "object")
       for (const [name, agent] of Object.entries(meta.agents)) if (["person", ""].includes(str(agent, "type"))) persons.add(name);
@@ -618,6 +669,9 @@ window.AmlLyricsFetch = (() => {
     const source = meta ? str(meta, "source") : "";
     if (/apple/i.test(source)) dto.source = "Apple Music (LyricsPlus)";
     else if (source) dto.source = source + " (LyricsPlus)";
+    if (str(meta, "language")) dto.language = str(meta, "language");
+    // Nothing to check it by: shown, but looked up again next time instead of being saved.
+    if (!names && !(duration > 0 && gotLength > 0)) dto.unsure = true;
     let anyWords = false;
     const wordType = str(doc, "type") === "Word";
     for (const row of doc.lyrics) {
@@ -663,7 +717,7 @@ window.AmlLyricsFetch = (() => {
       const writers = meta.songWriters.filter((w) => typeof w === "string" && w);
       if (writers.length) dto.writers = writers;
     }
-    return dto;
+    return otherCut(title, duration, gotTitle || title, gotLength) ? untime(dto) : dto;
   }
 
   // ------------------------------------------------------------------ LRCLIB (line by line)
@@ -675,14 +729,15 @@ window.AmlLyricsFetch = (() => {
     let pick = null;
     const found = await getJson(`https://lrclib.net/api/search?track_name=${q(baseTitle(title))}&artist_name=${q(firstArtist(artist))}`, 10, signal);
     if (Array.isArray(found)) {
-      let bestScore = -1;
+      let bestScore = -Infinity;
       for (const row of found) {
         const gotDuration = num(row, "duration");
-        if (!titleMatches(title, str(row, "trackName")) || !artistMatches(artist, str(row, "artistName"))) continue;
+        if (!titleMatches(title, str(row, "trackName")) || !artistMatches(artist, str(row, "artistName"))
+          || !sameLanguage(title, str(row, "trackName"))) continue;
         const timed = str(row, "syncedLyrics");
         const text = timed || str(row, "plainLyrics");
         if (!text) continue;
-        const score = (timed ? 10 : 0) + (ownScript(text) ? 6 : 0)
+        const score = (otherCut(title, duration, str(row, "trackName"), gotDuration) ? -50 : 0) + (timed ? 10 : 0) + (ownScript(text) ? 6 : 0)
           + (duration > 0 && gotDuration > 0 && durationMatches(duration, gotDuration) ? 20 + 3.5 - Math.abs(duration - gotDuration) : 0);
         if (score > bestScore) { bestScore = score; pick = row; }
       }
@@ -697,15 +752,21 @@ window.AmlLyricsFetch = (() => {
     const synced = str(pick, "syncedLyrics");
     if (synced) {
       for (const raw of synced.split(/\r?\n/)) {
-        const match = /^\s*\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/.exec(raw);
-        if (match) dto.lines.push({ t: Number(match[1]) * 60 + Number(match[2]), e: 0, text: match[3].trim() });
+        // A repeated line can carry all its times at once: [00:10.00][01:20.00]text
+        const match = /^\s*((?:\[\d+:\d+(?:\.\d+)?\]\s*)+)(.*)$/.exec(raw);
+        if (!match) continue;
+        for (const [, minutes, secs] of match[1].matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g))
+          dto.lines.push({ t: Number(minutes) * 60 + Number(secs), e: 0, text: match[2].trim() });
       }
       dto.lines.sort((a, b) => a.t - b.t);
       // A line lasts until the next one starts. Empty lines only mark a pause.
       for (let i = 0; i < dto.lines.length; i++)
         dto.lines[i].e = i + 1 < dto.lines.length ? dto.lines[i + 1].t : (duration > 0 ? duration : dto.lines[i].t + 5);
       dto.lines = dto.lines.filter((l) => l.text.length > 0);
-      if (dto.lines.length) { dto.timing = TIMING.LINE; return dto; }
+      if (dto.lines.length) {
+        dto.timing = TIMING.LINE;
+        return otherCut(title, duration, str(pick, "trackName") || title, num(pick, "duration")) ? untime(dto) : dto;
+      }
     }
     const plainText = str(pick, "plainLyrics");
     if (!plainText) return null;
@@ -800,7 +861,7 @@ window.AmlLyricsFetch = (() => {
     if (!files.length) return null;
     // Identifying an unknown number needs the network: do it in the background.
     void resolveAppleIds(files, duration);
-    let best = null, bestScore = -1;
+    let best = null, bestScore = -Infinity, bestTitle = "", bestLength = 0;
     const unknown = [];
     const now = Date.now();
     for (const file of files) {
@@ -812,7 +873,7 @@ window.AmlLyricsFetch = (() => {
         if (duration > 0 && file.length > 0 && Math.abs(file.length - duration) <= 2.5 && now - file.written < 240000) unknown.push(file);
         continue;
       }
-      if (!titleMatches(title, entry.title) || !artistMatches(artist, entry.artist)) continue;
+      if (!titleMatches(title, entry.title) || !artistMatches(artist, entry.artist) || !sameLanguage(title, entry.title)) continue;
       // Same title on another album can be another language version: when both albums are
       // known and differ, skip the file (the web lookups, which know the album, cover it).
       const albumKnown = album.length > 0 && !!entry.album;
@@ -821,16 +882,19 @@ window.AmlLyricsFetch = (() => {
       const length = file.length > 0 ? file.length : entry.duration;
       const score = (duration > 0 && length > 0 && durationMatches(duration, length) ? 20 : 0) + (sameAlbum ? 30 : 0)
         + (norm(entry.title) === norm(title) ? 4 : 0) + (file.written - now) / 86400000 / 1000;
-      if (score > bestScore) { bestScore = score; best = file; }
+      if (score > bestScore) { bestScore = score; best = file; bestTitle = entry.title; bestLength = length; }
     }
+    // Named by the store and as long as the song: this is what Apple itself shows, so no
+    // website is needed. Anything less certain only fills in (local: true).
+    const sure = !!best && durationMatches(duration, bestLength);
     if (!best && new Set(unknown.map((f) => f.id)).size === 1) best = unknown[0];
     if (!best) return null;
     const dto = parseTtml(appleTtml(await bridge.appleFile(best.path) || ""));
     if (!dto) return null;
     fixLiteralBreaks(dto);
     dto.source = "Apple Music";
-    dto.local = true;
-    return dto;
+    dto.local = !sure;
+    return bestTitle && otherCut(title, duration, bestTitle, bestLength) ? untime(dto) : dto;
   }
 
   async function localFallback(title, artist, album, duration) {
@@ -843,7 +907,8 @@ window.AmlLyricsFetch = (() => {
   // ------------------------------------------------------------------ the lookup
 
   // All sources start together. Returns the first useful answer, then lets slower ones
-  // improve the saved copy (improved() is told).
+  // improve the saved copy (improved() is told). With no lyrics, silent says how many of the
+  // sources gave no proper answer.
   async function fetchAll(title, artist, album, duration, improved) {
     let best = null, bestPriority = Infinity;
     const consider = (candidate, priority) => {
@@ -859,11 +924,12 @@ window.AmlLyricsFetch = (() => {
     const start = (source, priority) => {
       const entry = { priority };
       entry.promise = source(title, artist, album, duration, budget.signal)
-        .catch((e) => { log("lyrics: source failed: " + e.message); return null; })
+        .catch((e) => { log("lyrics: source failed: " + e.message); entry.failed = true; return null; })
         .then((value) => { entry.value = value; return entry; });
       return entry;
     };
-    let pending = [start(fromLrcRed, 0), start(fromLyricsPlus, 1), start(fromLrcLib, 2)];
+    const all = [start(fromLrcRed, 0), start(fromLyricsPlus, 1), start(fromLrcLib, 2)];
+    let pending = all;
     const GRACE = {};
     let grace = new Promise((resolve) => budget.signal.addEventListener("abort", () => resolve(GRACE), { once: true }));
     while (pending.length) {
@@ -874,6 +940,7 @@ window.AmlLyricsFetch = (() => {
       if (best?.timing === TIMING.WORD && bestPriority <= 0) break;
       if (best) grace = new Promise((resolve) => setTimeout(() => resolve(GRACE), best.timing === TIMING.WORD ? 300 : 900));
     }
+    const silent = all.filter((entry) => entry.failed || pending.includes(entry)).length;
     const first = best ?? { timing: TIMING.NONE, duet: false, local: false, lines: [] };
     (async () => {
       try {
@@ -888,7 +955,7 @@ window.AmlLyricsFetch = (() => {
         clearTimeout(budgetTimer);
       }
     })();
-    return first;
+    return { found: first, silent, sources: all.length };
   }
 
   // Remembered answers: in memory, and on disk (this web view's own storage) so a song
@@ -899,15 +966,15 @@ window.AmlLyricsFetch = (() => {
   const DISK = "aml.lyr.";
   const DISK_INDEX = "aml.lyr.index";
   const DISK_MAX = 60;
-  const MATCHER = 2; // raise when a matching fix makes saved lrc.red answers doubtful
+  const MATCHER = 3; // raise when a matching fix makes saved answers doubtful
 
   function readDisk(key) {
     try {
       const dto = JSON.parse(localStorage.getItem(DISK + key) || "null");
       if (!dto?.lines?.length) return null;
       if (dto.timing !== TIMING.WORD && Date.now() - (dto.savedAt || 0) > 7 * 86400000) return null;
-      // Older versions could save a song with its neighbour's lyrics: look those up again.
-      if (/lrc\.red/i.test(dto.source || "") && dto.matcher !== MATCHER) return null;
+      // Older versions could save another song's lyrics, from any source: look those up again.
+      if (dto.matcher !== MATCHER) return null;
       return fixLiteralBreaks(dto);
     } catch (e) {
       return null;
@@ -943,7 +1010,7 @@ window.AmlLyricsFetch = (() => {
     found.matcher = MATCHER;
     if (memory.size > 200) memory.clear();
     memory.set(key, { until: now + (found.local ? 30000 : found.timing === TIMING.NONE ? 180000 : 21600000), value: found });
-    if (found.timing !== TIMING.NONE) writeDisk(key, found);
+    if (found.timing !== TIMING.NONE && !found.unsure) writeDisk(key, found);
     if (notify) notifyChanged();
   }
 
@@ -957,11 +1024,17 @@ window.AmlLyricsFetch = (() => {
     // same title, artist and length as the originals, and must not share their lyrics.
     const ak = albumKey(album);
     const key = `${norm(title)}|${norm(artist)}|${Math.round(duration / 4)}` + (ak ? "|" + ak : "");
+    // Apple's own file first. The very first listing can take a while: then the websites are
+    // asked meanwhile.
+    const localJob = localFallback(title, artist, album, duration);
+    const localSoon = () => Promise.race([localJob, new Promise((resolve) => setTimeout(resolve, 1200, null))]);
+    // Certain, word by word, and not what we have already: nothing on the web beats it.
+    const settles = (local, have) => !!local && !local.local && local.timing === TIMING.WORD
+      && !(have && (have.source === local.source || sameLyrics(have, local)));
     const hit = memory.get(key);
     if (hit && Date.now() < hit.until) {
-      if (hit.value.timing === TIMING.WORD) return hit.value;
-      const local = await localFallback(title, artist, album, duration);
-      if (!local || !preferLyrics(hit.value, local)) return hit.value;
+      const local = await localSoon();
+      if (!settles(local, hit.value) && (hit.value.timing === TIMING.WORD || !local || !preferLyrics(hit.value, local))) return hit.value;
       rememberFetched(key, local, false);
       return local;
     }
@@ -969,17 +1042,28 @@ window.AmlLyricsFetch = (() => {
     const job = (async () => {
       try {
         let saved = readDisk(key);
+        const early = await localSoon();
+        if (settles(early, saved)) {
+          rememberFetched(key, early, false);
+          log(`lyrics: '${title}' | '${artist}' | ${Math.round(duration)}s -> word from Apple's own file (${early.lines.length} lines)`);
+          return early;
+        }
         if (saved && !saved.local) {
-          const upgrade = saved.timing === TIMING.WORD ? null : await localFallback(title, artist, album, duration);
-          if (upgrade && preferLyrics(saved, upgrade)) saved = upgrade;
+          if (saved.timing !== TIMING.WORD && early && preferLyrics(saved, early)) saved = early;
           rememberFetched(key, saved, false);
           return saved;
         }
-        let found = await fetchAll(title, artist, album, duration, (improved) => rememberFetched(key, improved, true));
+        const web = await fetchAll(title, artist, album, duration, (improved) => rememberFetched(key, improved, true));
+        let found = web.found;
         if (saved && preferLyrics(found, saved)) found = saved;
-        if (found.timing !== TIMING.WORD) {
-          const local = await localFallback(title, artist, album, duration);
-          if (local && preferLyrics(found, local)) found = local;
+        const local = await localJob;
+        if (local && (settles(local, found) || preferLyrics(found, local))) found = local;
+        if (!hasLyrics(found) && web.silent > 0) {
+          // Not "no lyrics": some sites could not be asked. Nothing is remembered, so the
+          // page's next try really asks again.
+          log(`lyrics: '${title}' | '${artist}' | nothing found, ${web.silent} of ${web.sources} sources gave no answer`);
+          if (web.silent === web.sources) throw new Error("No lyrics source answered");
+          return found;
         }
         rememberFetched(key, found, false);
         log(`lyrics: '${title}' | '${artist}' | ${Math.round(duration)}s -> ${found.timing} from ${found.source || "nowhere"} (${found.lines.length} lines)`);

@@ -649,7 +649,16 @@
       seeks.delete(m.id);
       if (target === undefined) return;  // an older tap, already replaced
       if (m.ok) clock.anchorSeek(target, fromEpoch(m.at), m.id);
-      else RLOG.add("seek", "Apple's progress bar could not be moved");
+      else {
+        RLOG.add("seek", "Apple's progress bar could not be moved");
+        // The song never jumped: go straight back to where it really is.
+        if (state.pendingSeek?.id === m.id) {
+          state.pendingSeek = null;
+          state.clock.trackId = null;
+          component.LYR.clock.valid = false;
+          component.LYR.clock.wasSeeking = false;
+        }
+      }
       publish();
     } else if ((m.type === "appleFiles" || m.type === "appleFile") && waiting.has(m.id)) {
       const resolve = waiting.get(m.id);

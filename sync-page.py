@@ -125,8 +125,9 @@ def main():
             shutil.copy2(src, dst)
     print("copied from the Remote: " + (", ".join(changed) if changed else "no changes"))
 
-    # Deploy. Every file's address carries a stamp of the page's contents, so the web view
-    # never keeps an old copy after an update.
+    # Deploy. The address of every script and style sheet, the romanisation worker included,
+    # carries a stamp of the page's contents, so the web view never keeps an old copy after an
+    # update. Fonts and vendor/ have none: they only change under a new name or folder.
     digest = hashlib.sha1()
     for path in sorted(PAGE.rglob("*")):
         if path.is_file():

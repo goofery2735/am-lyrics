@@ -36,6 +36,7 @@ __CRT_UUID_DECL(IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <winrt/base.h>
@@ -257,10 +258,26 @@ void Unwatch(LineWatch& watch) {
     watch.token = {};
 }
 
+struct WindowCtx;
+
+// One per web view: whether its page is really running. Apple's lyrics are only hidden while
+// it is. Touched only on the window's own UI thread.
+struct PageState {
+    std::weak_ptr<WindowCtx> ctx;
+    winrt::Microsoft::Web::WebView2::Core::CoreWebView2 core{nullptr};
+    winrt::event_token navigation{}, newWindow{}, message{}, failure{};
+    double startedAt = 0;  // NowMs, when the web view was made
+    double readyAt = 0;    // NowMs, when the page said hello
+    bool ready = false;    // the page has started and is showing something
+    bool failed = false;   // it could not start, or its browser process died
+    bool closed = false;   // we have let go of it
+};
+
 // One per Apple lyrics block we cover: the side panel, and the full-screen player's.
 struct Slot {
     winrt::weak_ref<Xaml::FrameworkElement> lyricsView;  // Apple's LyricsHostView
     winrt::weak_ref<Xaml::Controls::WebView2> view;
+    std::shared_ptr<PageState> page;
     winrt::weak_ref<Xaml::UIElement> apple;               // Apple's own lyrics, faded out
     std::vector<LineWatch> lines;
     // The line last posted to the page as started. When IsCurrent's value cannot be read,
@@ -301,6 +318,9 @@ struct WindowCtx : std::enable_shared_from_this<WindowCtx> {
     // A loaded web view whose Apple block was thrown away (Apple rebuilds the panel now and
     // then). The next block reuses it, so the page keeps running instead of loading again.
     Xaml::Controls::WebView2 spare{nullptr};
+    std::shared_ptr<PageState> sparePage;
+    int pageFailures = 0;  // pages that failed in a row
+    double coverAt = 0;    // NowMs: Apple's lyrics are left alone until then after a failure
     Side side;
     RoundArt cover;
     size_t lastFound = 0;
@@ -487,8 +507,20 @@ void SeekTo(const Xaml::Controls::WebView2& view, const Json::JsonObject& messag
 }
 
 void FollowSideSoon();
+void PageReady(const std::shared_ptr<PageState>& page);
 
-void OnPageMessage(const winrt::weak_ref<Xaml::Controls::WebView2>& weakView, const winrt::hstring& json) {
+// The latest media reading, for a page that has just started or just come back.
+void PostMedia(const Xaml::Controls::WebView2& view) {
+    std::wstring media;
+    {
+        std::lock_guard lock(g_mediaLock);
+        media = g_mediaJson;
+    }
+    if (!media.empty()) PostTo(view, media);
+}
+
+void OnPageMessage(const winrt::weak_ref<Xaml::Controls::WebView2>& weakView, const std::shared_ptr<PageState>& page,
+                   const winrt::hstring& json) {
     Json::JsonObject message{nullptr};
     if (!Json::JsonObject::TryParse(json, message)) return;
     auto view = weakView.get();
@@ -499,12 +531,8 @@ void OnPageMessage(const winrt::weak_ref<Xaml::Controls::WebView2>& weakView, co
     } else if (type == L"seekTo") {
         SeekTo(view, message);
     } else if (type == L"hello") {
-        std::wstring media;
-        {
-            std::lock_guard lock(g_mediaLock);
-            media = g_mediaJson;
-        }
-        if (!media.empty()) PostTo(view, media);
+        PostMedia(view);
+        PageReady(page);
     } else if (type == L"lyrics") {
         // "loading", "ready", "none", ...: kept on the web view itself, for FollowSide.
         view.Tag(winrt::box_value(message.GetNamedString(L"status", L"")));
@@ -564,7 +592,7 @@ struct TransparentStart {
     }
 };
 
-winrt::fire_and_forget InitView(Xaml::Controls::WebView2 view) {
+winrt::fire_and_forget InitView(Xaml::Controls::WebView2 view, std::shared_ptr<PageState> page) {
     ++g_queued;
     struct Done {
         ~Done() { --g_queued; }
@@ -577,33 +605,49 @@ winrt::fire_and_forget InitView(Xaml::Controls::WebView2 view) {
         transparent.emplace();
         auto environment = co_await Core::CoreWebView2Environment::CreateWithOptionsAsync(
             L"", winrt::hstring(data), nullptr);
-        if (g_stopping) co_return;
+        if (g_stopping || page->closed) co_return;
         co_await view.EnsureCoreWebView2Async(environment);
         transparent.reset();
+        if (g_stopping || page->closed) co_return;
         view.DefaultBackgroundColor(winrt::Windows::UI::Color{0, 0, 0, 0});
-        if (g_stopping) co_return;
         auto core = view.CoreWebView2();
+        if (!core) {  // closed while it was starting
+            Log(L"web view failed: it has no browser behind it");
+            page->failed = true;
+            co_return;
+        }
+        page->core = core;
         core.SetVirtualHostNameToFolderMapping(kPageHost, kPageFolder,
                                                Core::CoreWebView2HostResourceAccessKind::DenyCors);
         // Only the lyrics page, never anything it links to.
         std::wstring prefix = kPageOrigin;
-        core.NavigationStarting([prefix](auto&&, Core::CoreWebView2NavigationStartingEventArgs const& args) {
+        page->navigation = core.NavigationStarting([prefix](auto&&, Core::CoreWebView2NavigationStartingEventArgs const& args) {
             if (!std::wstring_view(args.Uri()).starts_with(prefix)) args.Cancel(true);
         });
-        core.NewWindowRequested([](auto&&, Core::CoreWebView2NewWindowRequestedEventArgs const& args) {
+        page->newWindow = core.NewWindowRequested([](auto&&, Core::CoreWebView2NewWindowRequestedEventArgs const& args) {
             args.Handled(true);
         });
         // The page's requests: press Apple's line, move the progress bar, the media reading,
         // Apple's saved lyric files, and its log lines.
         auto weak = winrt::make_weak(view);
-        core.WebMessageReceived([weak, prefix](auto&&, Core::CoreWebView2WebMessageReceivedEventArgs const& args) {
+        std::weak_ptr<PageState> weakPage = page;
+        page->message = core.WebMessageReceived([weak, weakPage, prefix](auto&&, Core::CoreWebView2WebMessageReceivedEventArgs const& args) {
             if (g_stopping) return;
             try {
                 if (!std::wstring_view(args.Source()).starts_with(prefix)) return;
-                OnPageMessage(weak, args.WebMessageAsJson());
+                if (auto state = weakPage.lock()) OnPageMessage(weak, state, args.WebMessageAsJson());
             } catch (const winrt::hresult_error& error) {
                 Log(L"page message failed " + Hex(error.code()));
             }
+        });
+        // The browser or the page crashed: the next round gives Apple's lyrics back and tries
+        // again later. Helper processes (graphics, sound) are restarted by WebView2 itself.
+        page->failure = core.ProcessFailed([weakPage](auto&&, Core::CoreWebView2ProcessFailedEventArgs const& args) {
+            auto kind = args.ProcessFailedKind();
+            if (kind != Core::CoreWebView2ProcessFailedKind::BrowserProcessExited &&
+                kind != Core::CoreWebView2ProcessFailedKind::RenderProcessExited)
+                return;
+            if (auto state = weakPage.lock()) state->failed = true;
         });
         auto settings = core.Settings();
         settings.AreDefaultContextMenusEnabled(false);
@@ -613,6 +657,10 @@ winrt::fire_and_forget InitView(Xaml::Controls::WebView2 view) {
         Log(L"web view ready");
     } catch (const winrt::hresult_error& error) {
         Log(L"web view failed " + Hex(error.code()) + L" " + std::wstring(error.message()));
+        page->failed = true;
+    } catch (...) {
+        Log(L"web view failed (unknown)");
+        page->failed = true;
     }
 }
 
@@ -634,27 +682,49 @@ void CollectLyricsViews(const Xaml::DependencyObject& node, std::vector<Xaml::Fr
         CollectLyricsViews(Xaml::Media::VisualTreeHelper::GetChild(node, i), out, visited, depth + 1);
 }
 
-void CloseView(const Xaml::Controls::WebView2& view) {
+// Runs one clean-up step. A window that is closing refuses some of them, and that must not
+// stop the steps after it.
+template <typename F>
+void Quietly(F&& step) {
     try {
-        view.Close();
+        step();
     } catch (...) {
     }
-    if (auto parent = Xaml::Media::VisualTreeHelper::GetParent(view).try_as<Xaml::Controls::Panel>()) {
-        uint32_t index = 0;
-        if (parent.Children().IndexOf(view, index)) parent.Children().RemoveAt(index);
+}
+
+void CloseView(const Xaml::Controls::WebView2& view, const std::shared_ptr<PageState>& page) {
+    if (page) {
+        page->closed = true;
+        if (auto core = std::exchange(page->core, nullptr)) {
+            Quietly([&] { core.NavigationStarting(page->navigation); });
+            Quietly([&] { core.NewWindowRequested(page->newWindow); });
+            Quietly([&] { core.WebMessageReceived(page->message); });
+            Quietly([&] { core.ProcessFailed(page->failure); });
+        }
     }
+    if (!view) return;
+    Quietly([&] { view.Close(); });
+    Quietly([&] {
+        if (auto parent = Xaml::Media::VisualTreeHelper::GetParent(view).try_as<Xaml::Controls::Panel>()) {
+            uint32_t index = 0;
+            if (parent.Children().IndexOf(view, index)) parent.Children().RemoveAt(index);
+        }
+    });
 }
 
 void Release(Slot& slot) {
     for (auto& watch : slot.lines) Unwatch(watch);
     slot.lines.clear();
     *slot.lastSent = nullptr;
-    if (auto view = slot.view.get()) CloseView(view);
+    CloseView(slot.view.get(), slot.page);
     slot.view = nullptr;
-    if (auto apple = slot.apple.get()) {
-        apple.Opacity(1);
-        apple.IsHitTestVisible(true);
-    }
+    slot.page = nullptr;
+    Quietly([&] {
+        if (auto apple = slot.apple.get()) {
+            apple.Opacity(1);
+            apple.IsHitTestVisible(true);
+        }
+    });
     slot.apple = nullptr;
 }
 
@@ -675,6 +745,19 @@ void HideApple(Slot& slot, const Xaml::Controls::Grid& host) {
     if (slot.apple.get() != element) slot.apple = winrt::make_weak(element);
     if (apple.Opacity() != 0) apple.Opacity(0);
     if (apple.IsHitTestVisible()) apple.IsHitTestVisible(false);
+}
+
+// The page has started: only now does it take the place of Apple's lyrics.
+void PageReady(const std::shared_ptr<PageState>& page) {
+    if (!page->ready) page->readyAt = NowMs();
+    page->ready = true;
+    auto ctx = page->ctx.lock();
+    if (!ctx) return;
+    for (auto& slot : ctx->slots) {
+        if (slot.page != page) continue;
+        if (auto lyricsView = slot.lyricsView.get())
+            if (auto host = HostOf(lyricsView)) HideApple(slot, host);
+    }
 }
 
 std::atomic<bool> g_warnedNoApple{false};
@@ -703,14 +786,16 @@ bool Cover(WindowCtx& ctx, const Xaml::FrameworkElement& lyricsView) {
     Xaml::Controls::WebView2 view{nullptr};
     bool fresh = false;
     // WinUI may shut a web view down once it leaves the screen; such a one cannot be reused.
-    if (ctx.spare && !ctx.spare.CoreWebView2()) {
+    if (ctx.spare && (!ctx.sparePage || ctx.sparePage->failed || !ctx.spare.CoreWebView2())) {
         Log(L"spare web view was shut down, making a new one");
-        CloseView(ctx.spare);
+        CloseView(ctx.spare, ctx.sparePage);
         ctx.spare = nullptr;
+        ctx.sparePage = nullptr;
     }
+    std::shared_ptr<PageState> page;
     if (ctx.spare) {
-        view = ctx.spare;
-        ctx.spare = nullptr;
+        view = std::exchange(ctx.spare, nullptr);
+        page = std::exchange(ctx.sparePage, nullptr);
         if (auto parent = Xaml::Media::VisualTreeHelper::GetParent(view).try_as<Xaml::Controls::Panel>()) {
             uint32_t index = 0;
             if (parent.Children().IndexOf(view, index)) parent.Children().RemoveAt(index);
@@ -721,6 +806,9 @@ bool Cover(WindowCtx& ctx, const Xaml::FrameworkElement& lyricsView) {
             return false;
         }
         view = Xaml::Controls::WebView2();
+        page = std::make_shared<PageState>();
+        page->ctx = ctx.weak_from_this();
+        page->startedAt = NowMs();
         fresh = true;
     }
     view.Name(kViewName);
@@ -740,15 +828,19 @@ bool Cover(WindowCtx& ctx, const Xaml::FrameworkElement& lyricsView) {
     Slot slot;
     slot.lyricsView = winrt::make_weak(lyricsView);
     slot.view = winrt::make_weak(view);
-    HideApple(slot, host);
+    slot.page = page;
+    // A new page has to say it is running first (PageReady): until then, and if it never
+    // does, Apple's own lyrics stay.
+    if (page->ready) HideApple(slot, host);
     ctx.slots.push_back(std::move(slot));
     wchar_t size[64];
     swprintf(size, 64, L" (%.0fx%.0f)", lyricsView.ActualWidth(), lyricsView.ActualHeight());
     if (!fresh) {
         Log(ctx.name + L": web view moved to Apple's new lyrics block" + size);
+        PostMedia(view);  // it heard nothing while it was set aside
     } else {
         Log(ctx.name + L": web view placed over Apple's lyrics" + size);
-        InitView(view);
+        InitView(view, page);
     }
     return true;
 }
@@ -860,6 +952,10 @@ void WatchLines(Slot& slot) {
     Log(L"following " + std::to_wstring(slot.lines.size()) + L" Apple lyric lines for timing");
 }
 
+constexpr double kPageStartMs = 20000;  // a page that has not said hello by then has failed
+
+void RestoreSide(WindowCtx& ctx);
+
 void Attach(WindowCtx& ctx) {
     // Keep slots whose Apple block and web view are both still on screen. Anything else is
     // freed, so a block that is still there gets covered again below.
@@ -868,12 +964,30 @@ void Attach(WindowCtx& ctx) {
         auto lyricsView = slot.lyricsView.get();
         auto view = slot.view.get();
         if (lyricsView && view && view.XamlRoot() && lyricsView.XamlRoot()) {
-            if (auto host = HostOf(lyricsView)) HideApple(slot, host);
-            WatchLines(slot);
-            continue;
-        }
-        if (view && !ctx.spare) {
+            auto& page = *slot.page;
+            if (!page.ready && !page.failed && NowMs() - page.startedAt > kPageStartMs) {
+                Log(ctx.name + L": the lyrics page did not start in time");
+                page.failed = true;
+            }
+            if (page.ready && !page.failed && !view.CoreWebView2()) page.failed = true;
+            if (!page.failed) {
+                if (page.ready) {
+                    if (auto host = HostOf(lyricsView)) HideApple(slot, host);
+                    if (NowMs() - page.readyAt > 60000) ctx.pageFailures = 0;
+                }
+                WatchLines(slot);
+                continue;
+            }
+            // Apple's lyrics come back, and ours are tried again after 5, 10, 20 ... 160 s.
+            ctx.pageFailures = std::min(ctx.pageFailures + 1, 6);
+            double wait = 2500.0 * (1 << ctx.pageFailures);
+            ctx.coverAt = NowMs() + wait;
+            Log(ctx.name + L": lyrics page failed, Apple's lyrics are back, trying again in " +
+                std::to_wstring(static_cast<int>(wait / 1000)) + L" s");
+            RestoreSide(ctx);
+        } else if (view && !ctx.spare && slot.page->ready && !slot.page->failed) {
             ctx.spare = view;  // keep it for the block Apple builds next
+            ctx.sparePage = std::exchange(slot.page, nullptr);
             slot.view = nullptr;
         }
         Release(slot);
@@ -892,7 +1006,7 @@ void Attach(WindowCtx& ctx) {
         bool covered = false;
         for (auto& slot : ctx.slots)
             if (slot.lyricsView.get() == lyricsView) covered = true;
-        if (!covered) Cover(ctx, lyricsView);
+        if (!covered && NowMs() >= ctx.coverAt) Cover(ctx, lyricsView);
     }
 }
 
@@ -1142,8 +1256,9 @@ void Detach(WindowCtx& ctx) {
     bool had = !ctx.slots.empty() || ctx.spare;
     ctx.slots.clear();
     if (ctx.spare) {
-        CloseView(ctx.spare);
+        CloseView(ctx.spare, ctx.sparePage);
         ctx.spare = nullptr;
+        ctx.sparePage = nullptr;
     }
     ctx.lastFound = 0;
     if (had) Log(ctx.name + L": Apple's lyrics restored");
@@ -1199,6 +1314,9 @@ void Round(WindowCtx& ctx) {
 // Uses only stack buffers and WriteFile: no heap, no locks.
 
 PVOID g_handler = nullptr;
+// Counted apart, so the many harmless ones Windows handles itself (a busy printer service, a
+// restarted helper) can never use up the room for a real crash.
+std::atomic<int> g_crashes{0};
 std::atomic<int> g_exceptions{0};
 thread_local bool t_inHandler = false;
 
@@ -1224,13 +1342,15 @@ int Where(void* address, wchar_t* out, int room, bool skipSystem = true) {
 
 LONG CALLBACK OnException(EXCEPTION_POINTERS* info) {
     const DWORD code = info->ExceptionRecord->ExceptionCode;
-    // Debugger chatter, thread names and C++ throws: not errors.
+    // Debugger chatter, thread names and C++ throws (Apple's, and our own): not errors.
     if (code == 0x406D1388 || code == 0x40010006 || code == 0x4001000A || code == 0x80000003 ||
-        code == 0x80000004 || code == 0xE06D7363)
+        code == 0x80000004 || code == 0xE06D7363 || code == 0x20474343)
         return EXCEPTION_CONTINUE_SEARCH;
     // Stack overflow and heap corruption: the stack or heap this handler needs is the broken part.
     if (code == 0xC00000FD || code == 0xC0000374) return EXCEPTION_CONTINUE_SEARCH;
-    if (t_inHandler || g_exceptions.fetch_add(1) > 300) return EXCEPTION_CONTINUE_SEARCH;
+    if (t_inHandler) return EXCEPTION_CONTINUE_SEARCH;
+    const bool crash = (code & 0xF0000000) == 0xC0000000;
+    if (crash ? g_crashes.fetch_add(1) >= 200 : g_exceptions.fetch_add(1) >= 60) return EXCEPTION_CONTINUE_SEARCH;
     t_inHandler = true;
     constexpr int kRoom = 1000;  // leaves space for the line ending
     wchar_t line[kRoom + 4];
@@ -1482,8 +1602,13 @@ struct MediaReader {
     MediaControl::GlobalSystemMediaTransportControlsSession session{nullptr};
     winrt::event_token sessionsToken{};
     winrt::event_token propsToken{};
-    std::atomic<bool> rehook{true};
-    std::atomic<bool> propsDirty{true};
+    // Shared with the callbacks: one can still be running after it is unsubscribed.
+    struct Signals {
+        std::atomic<bool> rehook{true};
+        std::atomic<bool> propsDirty{true};
+    };
+    std::shared_ptr<Signals> signals = std::make_shared<Signals>();
+    int emptyReads = 0;
     double propsAt = -1e9;
     std::wstring title, artist, album;
     std::wstring last;
@@ -1499,7 +1624,8 @@ struct MediaReader {
         session = nullptr;
     }
 
-    void Close() {
+    // Lets go of everything Windows gave us; the next reading asks for it afresh.
+    void Reset() {
         Unhook();
         try {
             if (manager && sessionsToken.value) manager.SessionsChanged(sessionsToken);
@@ -1507,7 +1633,21 @@ struct MediaReader {
         }
         sessionsToken = {};
         manager = nullptr;
+        signals->rehook = true;
+        emptyReads = 0;
+    }
+
+    void Close() {
+        Reset();
         labs.Forget();
+    }
+
+    // Windows can answer with nothing (no error, just no object) while a session is opening or
+    // closing. Reading from that crashed Apple Music twice on 2026-12-20.
+    void Empty() {
+        if (++emptyReads < 20) return;  // 2 s of nothing: start over
+        Log(L"media session gives no readings, starting over");
+        Reset();
     }
 
     static const wchar_t* StatusName(MediaControl::GlobalSystemMediaTransportControlsSessionPlaybackStatus status) {
@@ -1529,34 +1669,44 @@ struct MediaReader {
         try {
             if (!manager) {
                 manager = MediaControl::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                sessionsToken = manager.SessionsChanged([this](auto&&, auto&&) {
-                    rehook = true;
-                    propsDirty = true;
+                if (!manager) {
+                    failedAt = now;
+                    return;
+                }
+                sessionsToken = manager.SessionsChanged([signals = signals](auto&&, auto&&) {
+                    signals->rehook = true;
+                    signals->propsDirty = true;
                 });
             }
-            if (rehook.exchange(false)) {
+            if (signals->rehook.exchange(false)) {
                 Unhook();
                 for (auto candidate : manager.GetSessions()) {
-                    if (std::wstring_view(candidate.SourceAppUserModelId()).find(L"AppleMusic") == std::wstring_view::npos) continue;
+                    if (!candidate || std::wstring_view(candidate.SourceAppUserModelId()).find(L"AppleMusic") == std::wstring_view::npos) continue;
                     session = candidate;
-                    propsToken = session.MediaPropertiesChanged([this](auto&&, auto&&) { propsDirty = true; });
+                    propsToken = session.MediaPropertiesChanged([signals = signals](auto&&, auto&&) { signals->propsDirty = true; });
                     break;
                 }
-                propsDirty = true;
+                signals->propsDirty = true;
             }
             if (!session) {
                 json = L"{\"type\":\"media\",\"ok\":false}";
             } else {
                 // The title first, then the clock: a new title must not be paired with an older position.
-                if (propsDirty.exchange(false) || now - propsAt >= 5000) {
+                if (signals->propsDirty.exchange(false) || now - propsAt >= 5000) {
                     propsAt = now;
                     auto props = session.TryGetMediaPropertiesAsync().get();
+                    if (!props) {
+                        signals->propsDirty = true;
+                        return Empty();
+                    }
                     title = props.Title();
                     artist = props.Artist();
                     album = props.AlbumTitle();
                 }
                 auto playback = session.GetPlaybackInfo();
                 auto timeline = session.GetTimelineProperties();
+                if (!playback || !timeline) return Empty();
+                emptyReads = 0;
                 auto reportedRate = playback.PlaybackRate();
                 double rate = labs.Read(reportedRate ? reportedRate.Value() : 1.0);
                 auto stamp = timeline.LastUpdatedTime().time_since_epoch().count();
@@ -1570,8 +1720,7 @@ struct MediaReader {
             }
         } catch (const winrt::hresult_error& error) {
             failedAt = now;
-            Unhook();
-            rehook = true;
+            Reset();
             Log(L"media session read failed " + Hex(error.code()));
             return;
         }
@@ -1942,6 +2091,7 @@ extern "C" __declspec(dllexport) void AmlStart() {
         std::lock_guard lock(g_mediaLock);
         g_mediaJson.clear();
     }
+    g_crashes = 0;
     g_exceptions = 0;
     g_handler = AddVectoredExceptionHandler(1, OnException);
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
@@ -1949,8 +2099,10 @@ extern "C" __declspec(dllexport) void AmlStart() {
     Log(L"started");
 }
 
-// Returns TRUE only when nothing of this DLL is still queued, running or subscribed, so it
-// can be unloaded. On FALSE the loader keeps it mapped.
+// Stops everything and gives Apple's lyrics back. Always returns FALSE, which tells the
+// loader to keep the old copy in memory (about 1 MB per update, until Apple Music closes).
+// Windows gives no way to know that the last callback has left our code, and freeing code
+// that is still running crashes Apple Music.
 extern "C" __declspec(dllexport) BOOL AmlStop() {
     g_stopping = true;  // queued rounds, line notices and page messages now do nothing
     if (g_handler) RemoveVectoredExceptionHandler(g_handler);
@@ -2006,15 +2158,12 @@ extern "C" __declspec(dllexport) BOOL AmlStop() {
     }
     for (int i = 0; i < 300 && g_queued > 0; ++i) Sleep(10);
     clean = clean && g_queued == 0;
-    // The UI threads are still leaving the last bits of our code (returning from the queued
-    // work above); give them a moment before the loader frees it.
-    Sleep(100);
     if (clean) {
         for (HANDLE* event : {&g_quit, &g_fileWake, &g_listenWake}) {
             if (*event) CloseHandle(*event);
             *event = nullptr;
         }
     }
-    Log(clean ? L"stopped" : L"stopped, not clean: left loaded");
-    return clean;
+    Log(clean ? L"stopped" : L"stopped, but something did not finish in time");
+    return FALSE;
 }

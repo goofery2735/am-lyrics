@@ -2,7 +2,7 @@
 // @id              amlyrics-loader
 // @name            Apple Music lyrics swap (loader)
 // @description     Better lyrics inside Apple Music for Windows: loads %PUBLIC%\AMLyrics\amlyrics.dll (installed by am-lyrics SETUP.bat) and reloads it when it changes
-// @version         1.3
+// @version         1.4
 // @author          goofery2735
 // @github          https://github.com/goofery2735
 // @include         AppleMusic.exe
@@ -45,20 +45,45 @@ HMODULE g_module = nullptr;
 
 // The folder is in %PUBLIC%, which every account on the PC can see. Load only a mod that
 // belongs to this account (or to administrators or Windows, which an ordinary account
-// cannot change), so nobody else on the PC can put their code into this Apple Music.
-bool OwnedSafely(const wchar_t* path) {
+// cannot change) and that nobody else may change, so nobody else on the PC can put their code
+// into this Apple Music.
+bool IsTrusted(PSID who, PSID me) {
+    return IsWellKnownSid(who, WinBuiltinAdministratorsSid) || IsWellKnownSid(who, WinLocalSystemSid) || EqualSid(who, me);
+}
+
+// True when the permission list lets only trusted accounts write, delete or re-permission.
+bool OnlyTrustedCanChange(PACL list, PSID me) {
+    if (!list) return false;  // no list at all: everyone may do everything
+    constexpr DWORD kChange = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | FILE_DELETE_CHILD |
+                              DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    for (DWORD i = 0; i < list->AceCount; ++i) {
+        void* entry = nullptr;
+        if (!GetAce(list, i, &entry)) return false;
+        auto header = static_cast<ACE_HEADER*>(entry);
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE || (header->AceFlags & INHERIT_ONLY_ACE)) continue;
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;  // a kind we do not read: not safe
+        auto allowed = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+        if ((allowed->Mask & kChange) && !IsTrusted(&allowed->SidStart, me)) return false;
+    }
+    return true;
+}
+
+bool IsSafe(const wchar_t* path) {
     PSID owner = nullptr;
+    PACL list = nullptr;
     PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr,
-                              &descriptor) != ERROR_SUCCESS)
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
+                              &list, nullptr, &descriptor) != ERROR_SUCCESS)
         return false;
-    bool ok = IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid);
+    bool ok = false;
     HANDLE token = nullptr;
-    if (!ok && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         alignas(TOKEN_USER) BYTE buffer[256];
         DWORD length = 0;
-        if (GetTokenInformation(token, TokenUser, buffer, sizeof buffer, &length))
-            ok = EqualSid(owner, reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid);
+        if (GetTokenInformation(token, TokenUser, buffer, sizeof buffer, &length)) {
+            PSID me = reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid;
+            ok = IsTrusted(owner, me) && OnlyTrustedCanChange(list, me);
+        }
         CloseHandle(token);
     }
     LocalFree(descriptor);
@@ -76,10 +101,9 @@ bool ReadStamp(FILETIME& stamp, ULONGLONG& size) {
 void Unload() {
     if (!g_module) return;
     auto stop = reinterpret_cast<StopFn>(GetProcAddress(g_module, "AmlStop"));
-    // AmlStop returns FALSE when it could not tidy up in time; then the old copy stays
-    // mapped (a small leak) rather than freeing code the UI thread may still run.
+    // AmlStop returns FALSE to keep the old copy in memory (a small leak until Apple Music
+    // closes) rather than freeing code that a Windows callback may still be running.
     if (!stop || stop()) FreeLibrary(g_module);
-    else Wh_Log(L"old build did not stop cleanly, left loaded");
     g_module = nullptr;
 }
 
@@ -99,11 +123,12 @@ void CleanRunFolder() {
 // Returns false only when the copy failed (often a passing lock), so the watcher tries again.
 // A build that cannot load at all (wrong owner, wrong kind of PC) waits for a new file.
 bool LoadCurrent(unsigned generation) {
-    if (!OwnedSafely(kFolder) || !OwnedSafely(kSource)) {
-        Wh_Log(L"not loading: %s or the mod in it belongs to another account; run SETUP.bat", kFolder);
+    std::wstring run = std::wstring(kFolder) + L"\\run";
+    CreateDirectoryW(run.c_str(), nullptr);
+    if (!IsSafe(kFolder) || !IsSafe(kSource) || !IsSafe(run.c_str())) {
+        Wh_Log(L"not loading: another account owns or can change %s or the mod in it; run SETUP.bat", kFolder);
         return true;
     }
-    CreateDirectoryW((std::wstring(kFolder) + L"\\run").c_str(), nullptr);
     CleanRunFolder();
     // The tick count keeps the name new even if the mod restarts while an old copy of the
     // same process and generation is still mapped.

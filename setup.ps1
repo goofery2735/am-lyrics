@@ -75,14 +75,41 @@ Say 'Mod built.' 'Green'
 # refuses to load anything from it that belongs to another account.
 $public = if ($env:PUBLIC) { $env:PUBLIC } else { 'C:\Users\Public' }
 $folder = Join-Path $public 'AMLyrics'
-New-Item -ItemType Directory -Force $folder | Out-Null
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$trusted = @($me, 'S-1-5-18', 'S-1-5-32-544')
+# True when only you, Windows and administrators own it and may use it.
+function Test-Locked($path) {
+    try {
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        $acl = Get-Acl -LiteralPath $path
+        $sid = [System.Security.Principal.SecurityIdentifier]
+        if ($trusted -notcontains $acl.GetOwner($sid).Value) { return $false }
+        if (-not $acl.AreAccessRulesProtected) { return $false }
+        foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+            if ($trusted -notcontains $rule.IdentityReference.Value) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+# A folder somebody else could have prepared is not repaired but set aside, whole, and a new
+# one is made: permissions they gave themselves would otherwise live on inside it.
+if ((Test-Path -LiteralPath $folder) -and -not (Test-Locked $folder)) {
+    $aside = "$folder.old-$(Get-Date -Format 'yyyyMMddHHmmss')"
+    try { Rename-Item -LiteralPath $folder (Split-Path -Leaf $aside) }
+    catch { Stop-Setup "$folder can be changed by other accounts on this PC and could not be moved out of the way. Close Apple Music and run SETUP.bat again. If that does not help, ask an administrator to delete the folder." }
+    Say "The old folder could be changed by other accounts, so it was set aside: $aside" 'Yellow'
+}
+New-Item -ItemType Directory -Force $folder | Out-Null
 & icacls $folder /setowner "*$me" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Stop-Setup "$folder belongs to another account on this PC. Ask them (or an administrator) to delete it, then run SETUP.bat again."
 }
 & icacls $folder /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) { Stop-Setup "Could not lock $folder (icacls exit code $LASTEXITCODE)." }
+if (-not (Test-Locked $folder)) { Stop-Setup "Could not lock $folder. Run SETUP.bat again." }
+# Everything inside follows the folder's own permissions, whatever it had before.
+if (Get-ChildItem -LiteralPath $folder -Force | Select-Object -First 1) { & icacls "$folder\*" /reset /T /C /Q | Out-Null }
 Say "Folder ready: $folder" 'Green'
 
 # 4. The lyrics page. Copied in beside the old one, then swapped in, so Apple Music never

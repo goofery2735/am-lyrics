@@ -10,8 +10,8 @@ Lyrics for more songs inside Apple Music for Windows. It replaces the lyrics vie
 
 Apple Music's own lyrics are already good when Apple has them: words fill in as they are sung, the active line swells, background vocals and duets are shown, tapping a line jumps there, and some songs get a pronunciation line and translations. am-lyrics looks and behaves much the same, so on songs where Apple's lyrics are fine you will not see a big change. The differences:
 
-- **Lyrics where Apple has none.** Many songs have no lyrics in Apple Music, or only lyrics without timing, which do not follow the song. am-lyrics checks Apple first, then lrc.red, LyricsPlus (which collects lyrics from QQ Music, Spotify, Deezer and others) and LRCLIB, and uses the best timed version it finds (word by word when available, else line by line).
-- **Romanisation on every Japanese, Korean and Chinese song.** Apple shows pronunciation only for songs it has prepared it for. am-lyrics makes its own reading for any lyrics in those languages, including lyrics from the other sources.
+- **Lyrics where Apple has none.** Many songs have no lyrics in Apple Music, or only lyrics without timing, which do not follow the song. am-lyrics uses Apple's own word-by-word lyrics when Apple Music has saved them, and otherwise asks lrc.red, LyricsPlus (which collects lyrics from QQ Music, Spotify, Deezer and others) and LRCLIB, and uses the best timed version it finds (word by word when available, else line by line).
+- **Romanisation on Japanese, Korean and Mandarin songs.** Apple shows pronunciation only for songs it has prepared it for. am-lyrics makes its own reading for any lyrics in those languages, including lyrics from the other sources. Cantonese songs get no made-up pinyin when the lyrics say, or show by their characters, that they are Cantonese.
 - **Full-screen lyrics for those songs too.** Apple's full-screen player greys out its Lyrics button and centres the cover when Apple has no lyrics. When am-lyrics finds some, the button works and the lyrics open beside the cover as usual.
 - **Bigger full-screen lyrics.** In the full-screen player the text is larger with more space between lines.
 
@@ -24,7 +24,7 @@ Apple Music's own lyrics are already good when Apple has them: words fill in as 
 ### What it does not do (yet)
 
 - **Translations.** Apple's translations are not shown.
-- **Perfect coverage.** Some songs have lyrics nowhere, and then it shows none either.
+- **Perfect coverage.** Some songs have lyrics nowhere, and then it shows none either. When only another recording's lyrics exist (the studio version for a live one), the words are shown without timing.
 
 It runs inside Apple Music through Windhawk. Nothing else needs to run in the background.
 
@@ -41,14 +41,14 @@ You need Windows 10 or 11 on a normal (x64) PC, Apple Music from the Microsoft S
    3. Click **Compile Mod**, then **Exit Editing Mode**.
 5. Open Apple Music, play a song and open the lyrics.
 
-To update, download the zip again and run SETUP.bat again. Apple Music picks up the update by itself within a few seconds, with no restart. Step 4 is only needed again when the Windhawk part's version changed (the `@version` line at the top of `loader/amlyrics-loader.wh.cpp`, now 1.3): then click **Edit** on the mod in Windhawk instead of creating a new one, paste, and compile.
+To update, download the zip again and run SETUP.bat again. Apple Music picks up the update by itself within a few seconds, with no restart. Step 4 is only needed again when the Windhawk part's version changed (the `@version` line at the top of `loader/amlyrics-loader.wh.cpp`, now 1.4): then click **Edit** on the mod in Windhawk instead of creating a new one, paste, and compile.
 
 To remove it, open Windhawk and delete the mod (Apple's own lyrics come back). Then delete the folder `C:\Users\Public\AMLyrics`, and the mod's web cache in `%LOCALAPPDATA%\Packages\AppleInc.AppleMusicWin_nzyj5cx40ttqa\LocalCache\Local\AMLyrics`.
 
 ## Notes
 
-- **Where lyrics come from.** Apple Music's own lyrics are used first: while the lyrics view is open, Apple Music saves them on your PC, and the mod reads that file. For each song it also asks lrc.red, LyricsPlus and LRCLIB, sending the song's title, artist and album. When a song's title is shown in Latin letters but the lyrics site lists it in Japanese, Korean or Chinese, it looks up the original title with Apple's public iTunes search, sending the title and artist. To find out which song a saved Apple lyrics file belongs to, it asks Apple's public iTunes lookup (itunes.apple.com) with the Apple song numbers of the saved lyrics files and a country code. Nothing else leaves your PC.
-- **Files.** Everything lives in `C:\Users\Public\AMLyrics` (more exactly `%PUBLIC%\AMLyrics`). SETUP.bat makes that folder yours and locks it so only you, Windows and administrators can change it, because Apple Music loads code from it. The Windhawk part refuses to load the mod if it belongs to another account on the PC.
+- **Where lyrics come from.** Apple Music's own lyrics are used first: while the lyrics view is open, Apple Music saves them on your PC, and the mod reads that file. If it has no word-by-word lyrics from that file, or the file is not there yet, it asks lrc.red, LyricsPlus and LRCLIB, sending the song's title, artist, album and length. If the lyrics page itself cannot start or crashes, Apple's own lyrics stay or come back. When a song's title is shown in Latin letters but the lyrics site lists it in Japanese, Korean or Chinese, it looks up the original title with Apple's public iTunes search, sending the title and artist. To find out which song a saved Apple lyrics file belongs to, it asks Apple's public iTunes lookup (itunes.apple.com) with the Apple song numbers of the saved lyrics files and a country code. Nothing else leaves your PC.
+- **Files.** Everything lives in `C:\Users\Public\AMLyrics` (more exactly `%PUBLIC%\AMLyrics`). SETUP.bat makes that folder yours and locks it so only you, Windows and administrators can change it, because Apple Music loads code from it. The Windhawk part refuses to load the mod if another account on the PC owns it or is allowed to change it.
 - **Log.** If something looks wrong, `C:\Users\Public\AMLyrics\amlyrics.log` says what the mod saw.
 - This is an unofficial mod. It is not made or supported by Apple.
 
@@ -57,6 +57,7 @@ To remove it, open Windhawk and delete the mod (Apple's own lyrics come back). T
 - `src/amlyrics.cpp` is the mod's code inside Apple Music. It places a web view over Apple's lyrics view, reads the song and its position from Windows' media controls, reads Apple Music's sound level to time song starts and seeks, and answers the page's requests. SETUP.bat builds it; while working on it, `sh build.sh` (Git Bash) builds it with the same compiler and flags straight into the live folder, and a running Apple Music reloads it.
 - `loader/amlyrics-loader.wh.cpp` is the Windhawk mod. It only loads `amlyrics.dll` and swaps in new builds.
 - `page/` is the lyrics page, served inside Apple Music as `https://amlyrics.local/`. `page/shared/` is generated: it is copied from the author's Apple Music Remote project (not public) by `sync-page.py`, see `NOTE-lyrics-sync.md`. Without that project you can still edit everything in `page/`, including `page/shared/` (ignore its "do not edit" header and do not run `sync-page.py`), then run SETUP.bat to install it.
+- `python -I test/run.py` tests the lyrics page in a hidden Chrome or Edge, with a pretend Apple Music and pretend lyrics sites.
 - Touch `C:\Users\Public\AMLyrics\dump.flag` to write Apple Music's window layout to `tree-<window>.txt`.
 
 ## Credits
