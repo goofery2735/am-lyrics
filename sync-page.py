@@ -146,6 +146,12 @@ def main():
     tmp.rename(DEPLOY)
     shutil.rmtree(old, ignore_errors=True)
     print(f"deployed to {DEPLOY} (version {stamp})")
+    # An open lyrics page keeps running the old version. The loader swaps the DLL when its file
+    # time changes, and that opens the page afresh.
+    dll = DEPLOY.with_name("amlyrics.dll")
+    if dll.exists():
+        os.utime(dll)
+        print("Apple Music reloads the lyrics within a few seconds")
 
 
 if __name__ == "__main__":

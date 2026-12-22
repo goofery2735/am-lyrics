@@ -20,6 +20,9 @@ which part you touched. Paths are from the `projects` folder:
 
 `python -I am-lyrics/sync-page.py --check` tells you whether the mod's copy is behind the Remote.
 
+`sync-page.py` also refreshes the file time of the live `amlyrics.dll`. An open lyrics page keeps
+running its old scripts, and the loader swapping the DLL is what opens it afresh.
+
 If the lyrics component starts using something new from the rest of `app.js`, `sync-page.py` stops
 and names it. Add it to `ENV` in `sync-page.py` and give the mod's version in `boot()` in
 `page/standalone.js`.

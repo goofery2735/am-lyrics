@@ -170,5 +170,68 @@
     await new Promise((r) => setTimeout(r, 1500));
     is(romaji(), "", "reading by its language");
   });
+  await test("a Mandarin and Japanese duet gets each line read in its own language", async () => {
+    const lines = ["像誰踢飛的易拉罐", "一日三餐 奔波憂煩", "君が勇気なく眠り朝を迎えても", "但你的心會是藉著風的船", "大切に魔法をかけにゆくよ", "Your smile will be here"];
+    T.sites = { "lrclib.net": lrclib([{ trackName: "Duet", artistName: "X", duration: 200, syncedLyrics: lines.map((l, i) => `[00:${10 + i * 5}.00] ${l}`).join("\n") }]) };
+    media("Duet", "X", 5, 200);
+    await until("lyrics", () => body().includes(lines[0]));
+    await until("pinyin", () => /xiàng/.test(romaji()), 25000);
+    const read = romaji();
+    if (/[\u3040-\u30ff\u3400-\u9fff]/.test(read)) throw new Error("unread characters: " + read);
+    if (!/sān cān/.test(read) || !/yuuki/.test(read) || !/taisetsu/.test(read)) throw new Error(read);
+    if (/smile/.test(read)) throw new Error("English line romanised: " + read);
+  });
+  await test("an English line gets no romanised copy even when Apple sends one", async () => {
+    const p = (n, words) => `<p begin="${n * 5}.0" end="${n * 5 + 4}.0" itunes:key="L${n}"><span begin="${n * 5}.0" end="${n * 5 + 4}.0">${words}</span></p>`;
+    const roman = `<iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal"><transliterations><transliteration xml:lang="ja-Latn"><text for="L2">ai shiteru</text><text for="L3">Ha ha; friend</text></transliteration></transliterations></iTunesMetadata>`;
+    const file = `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xml:lang="ja"><head><metadata>${roman}</metadata></head><body dur="3:20"><div>${p(2, "愛してる")}${p(3, "Ha ha friends")}</div></body></tt>`;
+    T.sites = { "lrc.red": lrcRed([{ title: "Song Q", artist: "X", duration: 200, ttml: file }]) };
+    media("Song Q", "X", 5, 200);
+    await until("lyrics", () => body().includes("愛してる") && /shiteru/.test(romaji()));
+    if (/friend/.test(romaji())) throw new Error(romaji());
+  });
+  await test("a song listed only under its Japanese title is found", async () => {
+    const own = "ハイパーベンチレイション";
+    T.sites["itunes.apple.com"] = (url) => ({ json: { results: url.pathname === "/search" || url.searchParams.get("country") === "TW"
+      ? [{ trackId: 5, trackName: url.pathname === "/search" ? "Song S" : own, artistName: "X", trackTimeMillis: 200000 }] : [] } });
+    T.sites["lyricsplus.binimum.org"] = (url) => url.searchParams.get("title") === own ? plus("found it", { source: "Musixmatch", title: own })() : { status: 404, json: {} };
+    T.sites["lrc.red"] = lrcRed([]);
+    const r = await get("Song S", "X", "", 200);
+    is(text(r), "found it"); is(r.timing, "word", "timing");
+    T.sites["lyricsplus.binimum.org"] = () => plus("another song", { source: "Musixmatch", title: "Twilight" })();
+    is((await get("Song T", "X", "", 200)).timing, "none", "another song's words");
+  });
+  await test("a singer listed only under their Japanese name is found", async () => {
+    T.sites["itunes.apple.com"] = (url) => ({ json: { results: url.pathname === "/search" ? (url.searchParams.get("entity") === "musicArtist" ? [{ artistId: 9, artistName: "Mika N" }] : [])
+      : [{ artistId: 9, artistName: "Mika N" }, { artistId: 8, artistName: "別人" }, { artistId: 9, artistName: "NANA & 中島 美嘉" }, { artistId: 9, artistName: "中島 美嘉" }] } });
+    T.sites["lyricsplus.binimum.org"] = (url) => url.searchParams.get("artist") === "毛不易, 中島美嘉" ? plus("found her", { source: "Musixmatch" })() : { status: 404, json: {} };
+    T.sites["lrclib.net"] = lrclib([{ trackName: "别处的你 Another me", artistName: "毛不易", duration: 200, syncedLyrics: "[00:10.00] found her" }]);
+    await get("别处的你 Another me", "毛不易, Mika N", "", 200);
+    for (let i = 0; i < 40 && (await get("别处的你 Another me", "毛不易, Mika N", "", 200)).timing !== "word"; i++) await new Promise((f) => setTimeout(f, 100));
+    const r = await get("别处的你 Another me", "毛不易, Mika N", "", 200);
+    is(text(r), "found her"); is(r.timing, "word", "timing");
+    is(Object.keys(localStorage).some((k) => k.startsWith("aml.lyr.") && (localStorage.getItem(k) || "").includes("LRCLIB") && k.includes("别处的你")), false, "lesser answer kept");
+  });
+  await test("QQ Music is neither asked for nor accepted", async () => {
+    T.sites["lyricsplus.binimum.org"] = () => plus("finicky", { source: "QQ Music", title: "Song U", totalDuration: "3:20.0" })();
+    T.sites["lrclib.net"] = lrclib([{ trackName: "Song U", artistName: "X", duration: 200, syncedLyrics: "[00:10.00] steady" }]);
+    const r = await get("Song U", "X", "", 200);
+    is(text(r), "steady");
+    const asked = T.asked.filter((u) => u.includes("lyricsplus")).map((u) => new URL(u).searchParams.get("source"));
+    if (!asked.length || asked.some((s) => !s || /qq/i.test(s))) throw new Error(JSON.stringify(asked));
+  });
+  await test("other lyrics are moved onto Apple's line starts", async () => {
+    const starts = [10, 16, 21, 29, 34, 41], texts = ["one", "two", "three", "four", "five", "six"].map((w) => "line " + w);
+    const p = (t, words) => `<p begin="${t}.0" end="${t + 3}.0">${words}</p>`;
+    apple("777001", "Song R", "X", 200, "unused");
+    T.files[0].json = JSON.stringify({ data: [{ id: "777001", attributes: { ttml: `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Line" xml:lang="en"><body dur="3:20"><div>${starts.map((t, i) => p(t, texts[i])).join("")}</div></body></tt>` } }] });
+    T.sites["lyricsplus.binimum.org"] = () => ({ json: { type: "Word", metadata: { source: "Musixmatch", title: "Song R", totalDuration: "3:20.0" }, lyrics: starts.map((t, i) => ({ time: t * 1000 + 1400 + (i % 2) * 100, duration: 2000, text: texts[i], syllabus: [{ time: t * 1000 + 1400 + (i % 2) * 100, duration: 900, text: texts[i] }] })) } });
+    let r;
+    for (let i = 0; i < 40; i++) { r = await get("Song R", "X", "", 200); if (r.aligned) break; await new Promise((f) => setTimeout(f, 100)); }
+    is(r.timing, "word", "timing");
+    if (Math.abs(r.lines[1].t - 16) > 0.11 || Math.abs(r.lines[1].words[0].t - r.lines[1].t) > 0.001) throw new Error(JSON.stringify(r.lines[1]));
+    const again = await get("Song R", "X", "", 200);
+    is(again.lines[1].t, r.lines[1].t, "not moved twice");
+  });
   await fetch("/results", { method: "POST", body: JSON.stringify(results) });
 })();

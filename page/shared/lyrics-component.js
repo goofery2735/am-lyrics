@@ -166,7 +166,17 @@ window.AmlLyricsComponent = function (env) {
   // Apple starts each lyric line. That line's start time here, at that moment, is where the
   // song is, so the gap to this page's own clock is kept as a shift. Every line refreshes it,
   // and lyricSlide springs the change in, so it never jumps.
-  const APPLE_SYNC = { shift: 0, key: "", lines: 0, last: null, lastAt: 0 };
+  const APPLE_SYNC = { shift: 0, key: "", lines: 0, last: null, lastAt: 0, data: null, shifts: [] };
+
+  // Lyrics from elsewhere can be timed well but all early or late by the same amount. The gaps
+  // Apple's last few lines showed tell how much. Unlike the shift itself this belongs to the
+  // lyrics, not to the clock, so it still holds after a seek or a clock correction.
+  function appleLag() {
+    if (!EMBED || !LYR.key || APPLE_SYNC.key !== LYR.key || APPLE_SYNC.data !== LYR.data || !APPLE_SYNC.shifts.length) return 0;
+    const lag = middleShift(APPLE_SYNC.shifts);
+    return Math.abs(lag) < 0.25 ? 0 : lag;
+  }
+  const middleShift = (list) => list.map((one) => one.shift).sort((a, b) => a - b)[list.length >> 1];
   const normLine = (text) => String(text || "").normalize("NFKC").replace(/[\s\u200b-\u200d\u2060\p{P}\p{S}]/gu, "").toLowerCase();
 
   function appleLineStarted(text) {
@@ -210,7 +220,16 @@ window.AmlLyricsComponent = function (env) {
     APPLE_SYNC.lastAt = at;
     // Without the Earlier/Later adjustment, which is already in raw: measured against it, the
     // shift took the adjustment straight back out at the next line.
-    APPLE_SYNC.shift = best.t - (raw - LYR.offset);
+    const shift = best.t - (raw - LYR.offset);
+    if (APPLE_SYNC.key !== LYR.key || APPLE_SYNC.data !== data) APPLE_SYNC.shifts = [];
+    // A tapped line starts while the clock is still held at the jump: not a fair measurement.
+    if (!tapped) APPLE_SYNC.shifts = [...APPLE_SYNC.shifts.slice(-4), { shift, rev: LYR.clock.rev }];
+    // Apple's own line times are exact, so each line sets the clock. Other lyrics have every
+    // line a little early or late: following each one made them jump about, so those go by
+    // the middle of the last few lines.
+    const recent = APPLE_SYNC.shifts.filter((one) => one.rev === LYR.clock.rev);
+    APPLE_SYNC.shift = /^Apple Music/.test(data.source || "") || !recent.length ? shift : middleShift(recent);
+    APPLE_SYNC.data = data;
     APPLE_SYNC.key = LYR.key;
     APPLE_SYNC.rev = LYR.clock.rev;
     if (APPLE_SYNC.lines++ % 10 === 0) RLOG.add("lyrics", `apple clock shift ${APPLE_SYNC.shift.toFixed(3)}s`);
@@ -228,7 +247,9 @@ window.AmlLyricsComponent = function (env) {
     // The shift was measured against the PC's clock as it was. When the PC corrects its
     // clock (a new revision), that correction already covers the same gap: keeping the old
     // shift as well counted it twice (lyrics fell behind, then sprang back at the next line).
-    return EMBED && APPLE_SYNC.key === LYR.key && LYR.key && APPLE_SYNC.rev === LYR.clock.rev ? raw + APPLE_SYNC.shift : raw;
+    // What stays is how far off the lyrics themselves are.
+    const current = EMBED && APPLE_SYNC.key === LYR.key && LYR.key && APPLE_SYNC.data === LYR.data && APPLE_SYNC.rev === LYR.clock.rev;
+    return raw + (current ? APPLE_SYNC.shift : appleLag());
   }
 
   function rawLyricPosition(now) {
@@ -386,6 +407,8 @@ window.AmlLyricsComponent = function (env) {
     const timing = (data) => order[data.timing] || 0;
     if (timing(candidate) !== timing(current)) return timing(candidate) > timing(current);
     if (!!candidate.local !== !!current.local) return !candidate.local;
+    // The same lyrics, since lined up with Apple's own line starts.
+    if (candidate.source === current.source && candidate.aligned && !current.aligned) return true;
     return rank(candidate) > rank(current);
   }
 
@@ -738,13 +761,13 @@ window.AmlLyricsComponent = function (env) {
           parent.appendChild(node);
         };
         fill(line, "ly-main");
-        if (line.rom) { anyRoman = true; fill(line.rom, "ly-rom"); }
+        if (line.rom && !latinOnly(line)) { anyRoman = true; fill(line.rom, "ly-rom"); }
         // Background vocals and their romanised copy fold away as one box, so the text
         // stays where it is while it fades instead of jumping up onto the line above.
         const bgs = document.createElement("div");
         bgs.className = "ly-bgs";
         fill(line.bg, "ly-bg", bgs);
-        if (bgs.firstChild && line.bg?.rom) { anyRoman = true; fill(line.bg.rom, "ly-bg ly-bg-rom", bgs); }
+        if (bgs.firstChild && line.bg?.rom && !latinOnly(line.bg)) { anyRoman = true; fill(line.bg.rom, "ly-bg ly-bg-rom", bgs); }
         if (bgs.firstChild) { inner.appendChild(bgs); row.bgs = bgs; }
         row.hasBg = !!inner.querySelector(".ly-bg");
       });
@@ -816,6 +839,13 @@ window.AmlLyricsComponent = function (env) {
     return data.lines.some((line) => needsRomanization(line) || (line.bg && needsRomanization(line.bg)));
   }
 
+  // An English line (any Latin letters and no others) needs no romanised copy. Apple sends one
+  // anyway, often with only a dot or a quote mark written differently.
+  function latinOnly(line) {
+    const text = line.text || line.words?.map((word) => word.x || "").join("") || "";
+    return /\p{Script=Latin}/u.test(text) && !/[^\P{L}\p{Script=Latin}\p{Script=Common}]/u.test(text);
+  }
+
   function needsRomanization(line) {
     const supplied = line.rom?.text?.trim() || line.rom?.words?.some(word => word.x?.trim());
     const text = line.text || line.words?.map(word => word.x || "").join("") || "";
@@ -823,7 +853,7 @@ window.AmlLyricsComponent = function (env) {
   }
 
   // The mod's page stamps itself on <html>; the Remote's own number is raised by hand.
-  const ROMAN_WORKER_V = document.documentElement.dataset.v || "20261222b";
+  const ROMAN_WORKER_V = document.documentElement.dataset.v || "20261222c";
   // Loading the Japanese dictionary takes a moment, so inside Apple Music the worker stays for
   // the next songs. Phones and browsers get the memory back at once.
   const ROMAN_KEEP_MS = EMBED ? 180000 : 0;
@@ -1800,7 +1830,8 @@ window.AmlLyricsComponent = function (env) {
       const row = LYR.rows.find((candidate) => candidate.el === el);
       if (!row || row.lineIndex === undefined) return;
       // A hair early so the first letter is not clipped.
-      const target = Math.max(0, row.t - LYR.offset - 0.15);
+      const lag = appleLag();
+      const target = Math.max(0, row.t - LYR.offset - lag - 0.15);
       if (EMBED && window.chrome?.webview) {
         // Inside Apple Music: press Apple's own line (the DLL does it), so Apple seeks itself
         // and no window comes to the front. Repeats of a line are told apart by their order.
@@ -1811,7 +1842,7 @@ window.AmlLyricsComponent = function (env) {
         APPLE_SYNC.seekLine = line;
         APPLE_SYNC.seekAt = nowMs();
         // Apple jumps to the line's own start (not our hair-early target).
-        state.anchorSeekToSeconds?.(Math.max(0, row.t - LYR.offset));
+        state.anchorSeekToSeconds?.(Math.max(0, row.t - LYR.offset - lag));
         window.chrome.webview.postMessage({ type: "seekLine", text, nth });
       } else if (!state.seekToSeconds?.(target)) return;
       haptic("tap");

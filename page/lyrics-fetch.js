@@ -19,6 +19,8 @@ window.AmlLyricsFetch = (() => {
   // appleFile(path) -> the file's text or null.
   let bridge = null;
 
+  const round3 = (v) => Math.round(v * 1000) / 1000;
+
   // ------------------------------------------------------------------ text
 
   const isWs = (c) => /\s/u.test(c);
@@ -454,7 +456,6 @@ window.AmlLyricsFetch = (() => {
       }
       return source[source.length - 1].e;
     };
-    const round3 = (v) => Math.round(v * 1000) / 1000;
     const words = [];
     let done = 0;
     for (let i = 0; i < tokens.length; i++) {
@@ -654,8 +655,50 @@ window.AmlLyricsFetch = (() => {
 
   // ------------------------------------------------------------------ LyricsPlus (Apple, Musixmatch)
 
+  // How the singers sign their songs at home: "Mao Buyi, Mika Nakashima" -> "Mao Buyi, 中島美嘉".
+  // The store's artist page keeps the Latin name, but the songs in the home store do not. Empty
+  // when nobody is written differently there.
+  async function homeArtist(artist) {
+    const names = artist.split(/\s*[,&、]\s*/u).filter(Boolean).slice(0, 3);
+    const home = await Promise.all(names.map(async (name) => {
+      if (!isLatinTitle(name)) return name;
+      const found = await tryJson(`https://itunes.apple.com/search?entity=musicArtist&limit=5&country=${q(region || "US")}&term=${q(name)}`, 5);
+      const id = num((Array.isArray(found?.results) ? found.results : []).find((r) => norm(str(r, "artistName")) === norm(name)), "artistId");
+      if (!id) return name;
+      const lists = await Promise.all(["JP", "KR", "TW"].map((c) => tryJson(`https://itunes.apple.com/lookup?id=${id}&entity=song&limit=5&country=${c}`, 5)));
+      const signed = lists.flatMap((d) => (Array.isArray(d?.results) ? d.results : []))
+        .filter((r) => num(r, "artistId") === id).map((r) => str(r, "artistName"))
+        .find((n) => n && !isLatinTitle(n) && !/[,&、]/u.test(n));
+      return signed ? signed.replace(/\s+/gu, "") : name;
+    }));
+    const joined = home.join(", ");
+    return joined === names.join(", ") ? "" : joined;
+  }
+
+  // It knows many Japanese, Korean and Chinese songs only by the names used at home: nothing
+  // for "Yoru ni Kakeru", Apple's word timing for "夜に駆ける". With nothing word by word, ask again with the song's own title, then with the singers' own names.
+  // That can take longer than the other sources get; the page takes it over when it arrives.
   async function fromLyricsPlus(title, artist, album, duration, signal) {
-    let query = `title=${q(title)}&artist=${q(artist)}`;
+    let found = await askLyricsPlus(title, artist, album, duration, signal);
+    if (found?.timing === TIMING.WORD) return found;
+    const tryAs = async (name, by) => {
+      const other = await askLyricsPlus(name, by, "", duration).catch((e) => { log("lyrics: " + e.message); return null; });
+      if (other && (!found || rank(other.timing) > rank(found.timing))) found = other;
+      return found?.timing === TIMING.WORD;
+    };
+    const latin = isLatinTitle(title);
+    const titles = latin ? await originalTitles(title, artist, album, duration) : [title];
+    if (!titles.length) return found;
+    if (latin) for (const name of titles) if (await tryAs(name, artist)) return found;
+    const by = await homeArtist(artist);
+    if (by) for (const name of titles) if (await tryAs(name, by)) return found;
+    return found;
+  }
+
+  async function askLyricsPlus(title, artist, album, duration, signal) {
+    // Without QQ Music: each of its lines is a little early or late in its own way, and it puts
+    // credits among the words.
+    let query = `title=${q(title)}&artist=${q(artist)}&source=apple,lyricsplus,deezer,musixmatch-word,musixmatch`;
     if (album) query += `&album=${q(album)}`;
     if (duration > 0) query += `&duration=${seconds(duration)}`;
     const doc = await getJson("https://lyricsplus.binimum.org/v2/lyrics/get?" + query, 8, signal);
@@ -680,6 +723,7 @@ window.AmlLyricsFetch = (() => {
     const sides = new Map();
     const dto = { timing: TIMING.NONE, duet: false, local: false, source: "LyricsPlus", lines: [] };
     const source = meta ? str(meta, "source") : "";
+    if (/\bqq\b/i.test(source)) return null;
     if (/apple/i.test(source)) dto.source = "Apple Music (LyricsPlus)";
     else if (source) dto.source = source + " (LyricsPlus)";
     if (str(meta, "language")) dto.language = str(meta, "language");
@@ -979,7 +1023,7 @@ window.AmlLyricsFetch = (() => {
   const DISK = "aml.lyr.";
   const DISK_INDEX = "aml.lyr.index";
   const DISK_MAX = 60;
-  const MATCHER = 3; // raise when a matching fix makes saved answers doubtful
+  const MATCHER = 7; // raise when a matching fix makes saved answers doubtful
 
   function readDisk(key) {
     try {
@@ -987,7 +1031,9 @@ window.AmlLyricsFetch = (() => {
       if (!dto?.lines?.length) return null;
       if (dto.timing !== TIMING.WORD && Date.now() - (dto.savedAt || 0) > 7 * 86400000) return null;
       // Older versions could save another song's lyrics, from any source: look those up again.
-      if (dto.matcher !== MATCHER) return null;
+      // So are answers without word timing (more places are asked for it since) and QQ Music's
+      // (no longer used).
+      if (dto.matcher !== MATCHER && !(dto.matcher >= 3 && dto.timing === TIMING.WORD && !/^QQ/.test(dto.source || ""))) return null;
       return fixLiteralBreaks(dto);
     } catch (e) {
       return null;
@@ -1024,6 +1070,9 @@ window.AmlLyricsFetch = (() => {
     if (memory.size > 200) memory.clear();
     memory.set(key, { until: now + (found.local ? 30000 : found.timing === TIMING.NONE ? 180000 : 21600000), value: found });
     if (found.timing !== TIMING.NONE && !found.unsure) writeDisk(key, found);
+    // Better, but not certain enough to save: forget the lesser saved answer, or it would come
+    // back after a restart and keep this one from being asked for.
+    else if (found.unsure) try { localStorage.removeItem(DISK + key); } catch (e) { /* nothing saved */ }
     if (notify) notifyChanged();
   }
 
@@ -1089,10 +1138,89 @@ window.AmlLyricsFetch = (() => {
     return job;
   }
 
-  // What /api/lyrics answers in the Remote: the lyrics plus Korean romanisation and timed
-  // romanisation, on a copy (the remembered one stays as fetched).
+  // ------------------------------------------------------------------ lining up with Apple
+
+  // Lyrics from elsewhere can be timed well but all early or late by the
+  // same amount. Apple's own file says when each line really starts, so the two are matched by
+  // their line starts. Returns the seconds to add to `lines` (0 when they agree already), or
+  // null when no single amount explains the difference.
+  const ALIGN_MAX = 10, ALIGN_MIN = 0.15;
+  function lineOffset(lines, apple) {
+    const usable = (list) => list.filter((l) => l.text && l.t > 0);
+    const mine = usable(lines), theirs = usable(apple);
+    const settle = (value) => (Math.abs(value) < ALIGN_MIN ? 0 : round3(value));
+    const middle = (values) => [...values].sort((a, b) => a - b)[values.length >> 1];
+
+    // By text: the same line, the same number of times in both, each with its own partner.
+    const byText = (list) => {
+      const map = new Map();
+      for (const l of list) { const key = norm(l.text); if (key) map.set(key, [...(map.get(key) || []), l.t]); }
+      return map;
+    };
+    const known = byText(theirs);
+    const gaps = [];
+    for (const [key, times] of byText(mine)) {
+      const others = known.get(key);
+      if (others?.length === times.length) times.forEach((t, i) => gaps.push(others[i] - t));
+    }
+    if (gaps.length >= 4) {
+      const offset = middle(gaps);
+      const agree = gaps.filter((gap) => Math.abs(gap - offset) <= 0.4);
+      return agree.length >= gaps.length * 0.6 && Math.abs(offset) <= ALIGN_MAX ? settle(middle(agree)) : null;
+    }
+
+    // By rhythm, for the same words written differently (simplified and traditional Chinese):
+    // the shift that puts the most line starts on top of each other, if it clearly wins.
+    if (Math.min(mine.length, theirs.length) < 10) return null;
+    const hits = (offset) => {
+      const found = [];
+      let j = 0;
+      for (const l of mine) {
+        const t = l.t + offset;
+        while (j + 1 < theirs.length && Math.abs(theirs[j + 1].t - t) <= Math.abs(theirs[j].t - t)) j++;
+        if (Math.abs(theirs[j].t - t) <= 0.25) found.push(theirs[j].t - l.t);
+      }
+      return found;
+    };
+    const steps = [];
+    for (let i = -ALIGN_MAX * 10; i <= ALIGN_MAX * 10; i++) steps.push({ offset: i / 10, found: hits(i / 10) });
+    const best = steps.reduce((a, b) => (b.found.length > a.found.length ? b : a));
+    const rival = Math.max(0, ...steps.filter((s) => Math.abs(s.offset - best.offset) > 0.6).map((s) => s.found.length));
+    if (best.found.length < Math.min(mine.length, theirs.length) * 0.7 || best.found.length < rival * 1.5) return null;
+    return settle(middle(best.found));
+  }
+
+  function shiftLyrics(lyrics, by) {
+    const move = (item) => {
+      if (!item) return;
+      if (item.t || item.e) { item.t = Math.max(0, round3(item.t + by)); item.e = Math.max(0, round3(item.e + by)); }
+      item.words?.forEach(move);
+      move(item.bg);
+      move(item.rom);
+    };
+    lyrics.lines.forEach(move);
+    lyrics.aligned = by;
+  }
+
+  async function alignWithApple(lyrics, title, artist, album, duration) {
+    if ((lyrics.timing !== TIMING.WORD && lyrics.timing !== TIMING.LINE) || lyrics.source === "Apple Music") return;
+    [artist, album] = splitAlbum(artist, album);
+    const job = localFallback(title.trim(), artist.trim(), (album || "").trim(), duration);
+    const apple = await Promise.race([job, new Promise((resolve) => setTimeout(resolve, 1200, null))]);
+    // Only a file that is surely this very recording, with times of its own.
+    if (!apple || apple.local || (apple.timing !== TIMING.WORD && apple.timing !== TIMING.LINE)) return;
+    const by = lineOffset(lyrics.lines, apple.lines);
+    if (!by) return;
+    shiftLyrics(lyrics, by);
+    log(`lyrics: '${title}' from ${lyrics.source}: moved ${by > 0 ? "+" : ""}${by.toFixed(2)}s to line up with Apple's lines`);
+  }
+
+  // What /api/lyrics answers in the Remote: the lyrics lined up with Apple's, plus Korean
+  // romanisation and timed romanisation, on a copy (the remembered one stays as fetched).
   async function get(title, artist, album, duration) {
-    const lyrics = structuredClone(await getCore(String(title || ""), String(artist || ""), String(album || ""), Number(duration) || 0));
+    const query = [String(title || ""), String(artist || ""), String(album || ""), Number(duration) || 0];
+    const lyrics = structuredClone(await getCore(...query));
+    await alignWithApple(lyrics, ...query);
     addKoreanRomanisation(lyrics);
     timeUntimedRomanisation(lyrics);
     return lyrics;

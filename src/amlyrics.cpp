@@ -1586,6 +1586,18 @@ struct AppleSound {
         double since = NowMs() - refreshedAt;
         if (since > 5000 || (meters.empty() && since > 1000)) Refresh();
         if (meters.empty()) return -1;
+        double loudest = Loudest();
+        // Apple Music can open a new session for a jump or a new song. The ones known so far
+        // then stay silent, so while it is quiet, look for new ones often.
+        if (loudest <= 0 && NowMs() - refreshedAt > 150) {
+            Refresh();
+            if (meters.empty()) return -1;
+            loudest = Loudest();
+        }
+        return loudest;
+    }
+
+    double Loudest() {
         float loudest = 0;
         for (auto& meter : meters) {
             float value = 0;

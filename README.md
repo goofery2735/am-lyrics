@@ -10,7 +10,7 @@ Lyrics for more songs inside Apple Music for Windows. It replaces the lyrics vie
 
 Apple Music's own lyrics are already good when Apple has them: words fill in as they are sung, the active line swells, background vocals and duets are shown, tapping a line jumps there, and some songs get a pronunciation line and translations. am-lyrics looks and behaves much the same, so on songs where Apple's lyrics are fine you will not see a big change. The differences:
 
-- **Lyrics where Apple has none.** Many songs have no lyrics in Apple Music, or only lyrics without timing, which do not follow the song. am-lyrics uses Apple's own word-by-word lyrics when Apple Music has saved them, and otherwise asks lrc.red, LyricsPlus (which collects lyrics from QQ Music, Spotify, Deezer and others) and LRCLIB, and uses the best timed version it finds (word by word when available, else line by line).
+- **Lyrics where Apple has none.** Many songs have no lyrics in Apple Music, or only lyrics without timing, which do not follow the song. am-lyrics uses Apple's own word-by-word lyrics when Apple Music has saved them, and otherwise asks lrc.red, LyricsPlus (which collects lyrics from Spotify, Deezer and others) and LRCLIB, and uses the best timed version it finds (word by word when available, else line by line).
 - **Romanisation on Japanese, Korean and Mandarin songs.** Apple shows pronunciation only for songs it has prepared it for. am-lyrics makes its own reading for any lyrics in those languages, including lyrics from the other sources. Cantonese songs get no made-up pinyin when the lyrics say, or show by their characters, that they are Cantonese.
 - **Full-screen lyrics for those songs too.** Apple's full-screen player greys out its Lyrics button and centres the cover when Apple has no lyrics. When am-lyrics finds some, the button works and the lyrics open beside the cover as usual. When nobody has any, the same spot says so instead of disappearing.
 - **Bigger full-screen lyrics.** In the full-screen player the text is larger with more space between lines.
@@ -62,7 +62,7 @@ To remove it, open Windhawk and delete the mod (Apple's own lyrics come back). T
 
 ## Credits
 
-- Lyrics: [lrc.red](https://lrc.red), [LyricsPlus](https://lyricsplus.binimum.org) (collects from Apple Music, QQ Music, Spotify, Deezer and its own users), [LRCLIB](https://lrclib.net).
+- Lyrics: [lrc.red](https://lrc.red), [LyricsPlus](https://lyricsplus.binimum.org) (collects from Apple Music, Spotify, Deezer and its own users), [LRCLIB](https://lrclib.net).
 - Romanisation: [kuromoji](https://github.com/takuyaa/kuromoji.js) (Apache-2.0), [WanaKana](https://github.com/WaniKani/WanaKana) (MIT), [pinyin-pro](https://github.com/zh-lx/pinyin-pro) (MIT). Their licenses are in `page/vendor`.
 - Fonts: Bricolage Grotesque and Hanken Grotesk (SIL Open Font License, in `page/fonts`).
 - [Windhawk](https://windhawk.net/) by Michael Maltsev.

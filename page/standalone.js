@@ -65,6 +65,9 @@
 
   const REPORT_LAG = 0.96;
   const GATE_SILENCE = 0.0001, GATE_SOUND = 0.0005, GATE_NO_GAP = 0.4, GATE_DEADLINE = 3.5;
+  // A jump or a resume is back within a second. Not heard by then, the sound was missed: go on
+  // with the estimate rather than leave the lyrics standing still.
+  const GATE_DEADLINE_SHORT = 1.2;
   const normRate = (r) => (Number.isFinite(r) && r > 0 && r <= 4 ? r : 1);
 
   class RateClock {
@@ -144,7 +147,7 @@
       } else if (peak < GATE_SILENCE) this.gateSilent = true;
       else if (peak > GATE_SOUND && this.gateSilent) outcome = this.releaseGate(at, elapsed);
       else if (!this.gateSilent && elapsed > GATE_NO_GAP) outcome = this.dropGate(`no gap in the sound after ${elapsed.toFixed(2)}s, kept the estimate`);
-      if (outcome === null && elapsed > GATE_DEADLINE) outcome = this.dropGate(`still quiet after ${elapsed.toFixed(2)}s, kept the estimate`);
+      if (outcome === null && elapsed > (this.gateKind === "track" ? GATE_DEADLINE : GATE_DEADLINE_SHORT)) outcome = this.dropGate(`still quiet after ${elapsed.toFixed(2)}s, kept the estimate`);
       if (outcome !== null) this.finishGate(outcome);
     },
     finishGate(outcome) {
