@@ -11,12 +11,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
-done = threading.Event()
-results = []
+PARTS = 3  # as numbered in cases.js; each gets a browser of its own, all at once
+done = threading.Semaphore(0)
+results = {}
 
 
 def browser():
@@ -49,28 +51,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        results.extend(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        part = int(self.path.rsplit("=", 1)[1])
+        results[part] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.send_response(204)
         self.end_headers()
-        done.set()
+        done.release()
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    profile = tempfile.mkdtemp(prefix="aml-test-")
-    process = subprocess.Popen([browser(), "--headless=new", "--no-first-run", "--disable-extensions", "--window-size=420,800",
-                                f"--user-data-dir={profile}", f"http://127.0.0.1:{server.server_port}/index.html"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    finished = done.wait(120)
-    process.terminate()
-    process.wait(10)
-    shutil.rmtree(profile, ignore_errors=True)
-    for row in results:
+    exe, running = browser(), []
+    for part in range(1, PARTS + 1):
+        profile = tempfile.mkdtemp(prefix="aml-test-")
+        running.append((profile, subprocess.Popen(
+            [exe, "--headless=new", "--no-first-run", "--disable-extensions", "--window-size=420,800",
+             f"--user-data-dir={profile}", f"http://127.0.0.1:{server.server_port}/index.html?part={part}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+    end = time.monotonic() + 120
+    finished = all([done.acquire(timeout=max(0, end - time.monotonic())) for _ in running])
+    for profile, process in running:
+        process.terminate()
+        process.wait(10)
+        shutil.rmtree(profile, ignore_errors=True)
+    rows = [row for part in sorted(results) for row in results[part]]
+    for row in rows:
         print(("ok    " if row["ok"] else "FAIL  ") + row["name"] + ("" if row["ok"] else "\n        " + row["error"]))
-    failed = sum(not row["ok"] for row in results)
-    print(f"{len(results) - failed} of {len(results)} passed" if finished else "the tests did not finish")
+    failed = sum(not row["ok"] for row in rows)
+    print(f"{len(rows) - failed} of {len(rows)} passed" if finished else "the tests did not finish")
     sys.exit(1 if failed or not finished else 0)
 
 

@@ -1,7 +1,12 @@
 "use strict";
 (async () => {
   const results = [];
+  // run.py opens the page once per part, all at the same time. Tests in one part may build on
+  // each other, tests in different parts must not.
+  const only = Number(new URLSearchParams(location.search).get("part")) || 0;
+  let part = 1;
   const test = async (name, run) => {
+    if (only && part !== only) return;
     T.reset();
     try { await run(); results.push({ name, ok: true }); } catch (e) { results.push({ name, ok: false, error: String(e.stack || e) }); }
   };
@@ -80,6 +85,16 @@
     is((await get("Song E (Meditation)", "X", "", 200)).timing, "none", "meditation");
     is((await get("Song E (feat. Y)", "X", "", 200)).timing, "word", "feat");
   });
+  await test("times and singers written into untimed Apple lyrics are read", async () => {
+    const file = (rows) => `<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="en"><body><div>${rows.map((r) => `<p>${r}</p>`).join("")}</div></body></tt>`;
+    const play = (title, rows) => { T.sites["lrc.red"] = lrcRed([{ title, artist: "X", duration: 200, ttml: file(rows) }]); return get(title, "X", "", 200); };
+    const r = await play("Stamped", ["[ti:Song]", "[offset:0]", "[00:00.00]Song (Live)", "[00:01.00]词：甲", "[00:02.00]曲：乙/丙", "[00:20.00]楠：", "[00:20.20]first", "[00:25.00]郑：", "[00:25.10]second", "[00:30.00]合：", "[00:30.50]他说：third", "[00:35.00]fourth"]);
+    is(r.timing, "line", "timing");
+    is(r.lines.map((l) => `${l.t}-${l.e}${l.side ? "R" : ""} ${l.text}`).join("|"), "20.2-25 first|25.1-30R second|30.5-35 他说：third|35-40 fourth");
+    is(r.duet, true, "duet");
+    const plain = await play("Unstamped", ["one", "two: three", "four", "five", "six"]);
+    is(`${plain.timing} ${plain.lines.length} ${plain.duet}`, "plain 5 false");
+  });
   await test("repeated LRC lines appear at each of their times", async () => {
     T.sites["lrclib.net"] = lrclib([{ trackName: "Song F", artistName: "X", duration: 200, syncedLyrics: "[00:10.00][01:20.00]chorus\n[00:30.50]verse" }]);
     const r = await get("Song F", "X", "", 200);
@@ -120,6 +135,7 @@
   const body = () => document.getElementById("lyricsBody").textContent;
   const state = () => document.getElementById("lyricsState").textContent;
   const romaji = () => [...document.querySelectorAll(".ly-rom")].map((n) => n.textContent).join(" ").trim();
+  part = 2;
   await test("the page says hello, which is what hides Apple's lyrics", () => until("hello", () => T.posted.some((m) => m.type === "hello")));
   await test("offline shows the error, then recovers by itself", async () => {
     for (const host of ["lrc.red", "lyricsplus.binimum.org", "lrclib.net"]) T.sites[host] = () => "offline";
@@ -131,7 +147,9 @@
   await test("Earlier/Later stays in place when Apple reports the next line", async () => {
     localStorage.setItem("amr.lyricsOffset", "0.5");
     try {
-      T.sites["lrc.red"] = lrcRed([{ title: "Song Off", artist: "X", duration: 200, ttml: ttml("one") }]);
+      apple("950", "Song Off", "X", 200, "one");
+      await get("Song Off", "X", "", 200);
+      await until("file identified", () => localStorage.getItem("aml.appleIds")?.includes('"950"'));
       media("Song Off", "X", 10, 200, "Paused");
       await until("lyrics", () => body().includes("0.5s earlier"));
       const before = T.component.lyricPosition(performance.now());
@@ -139,6 +157,18 @@
       const after = T.component.lyricPosition(performance.now());
       if (Math.abs(after - 10.5) > 0.2) throw new Error(`the line starts at 10 s, set 0.5 s earlier: got ${after} (before ${before})`);
     } finally { localStorage.removeItem("amr.lyricsOffset"); }
+  });
+  await test("Apple starting a line sets the clock by Apple's own time for it, never by other lyrics'", async () => {
+    T.sites["lrc.red"] = lrcRed([{ title: "Song Clock", artist: "X", duration: 200, ttml: ttml("one").replaceAll("10.0", "9.6") }]);
+    media("Song Clock", "X", 11, 200, "Paused");
+    await until("lyrics", () => T.component.LYR.data?.lines[0].t === 9.6);
+    const data = T.component.LYR.data, where = () => T.component.lyricPosition(performance.now());
+    const before = where();
+    T.tell({ type: "appleLine", text: "one" });
+    if (Math.abs(where() - before) > 0.01) throw new Error("the clock followed lyrics that are not Apple's");
+    data.appleLines = [{ t: 10, text: "one" }];
+    T.tell({ type: "appleLine", text: "one" });
+    if (Math.abs(where() - 10) > 0.01) throw new Error(`wanted 10, got ${where()}`);
   });
   await test("a seek Apple refuses does not leave the lyrics at the tapped line", async () => {
     T.sites["lrclib.net"] = lrclib([{ trackName: "Song L", artistName: "X", duration: 200, syncedLyrics: "[00:10.00]one\n[02:30.00]far away" }]);
@@ -154,6 +184,53 @@
     T.tell({ type: "seekDone", id: T.posted.find((m) => m.type === "seekTo").id, ok: false, at: Date.now() });
     await until("back at line one", () => document.querySelector(".ly-line.on")?.textContent.includes("one"), 2500);
   });
+  await test("adlibs in brackets become small ones, whole bracket lines stay", async () => {
+    const show = (lines, timing = "line") => {
+      const data = { source: "Test", timing, lines: lines.map((l, i) => ({ t: 10 + i * 3, e: 12 + i * 3, ...(typeof l === "string" ? { text: l } : l) })) };
+      T.component.setLyrics(data);
+      return data.lines.map((l) => l.text + (l.bg ? ` [${l.bg.text}]` : ""));
+    };
+    const cases = [
+      ["Pop a bean (Pop it, pop it)", "Pop a bean [Pop it, pop it]"],
+      ["Pussy **** (Pussy ****), I'm on that lean (I'm on that lean)", "Pussy ****, I'm on that lean [Pussy ****, I'm on that lean]"],
+      ["(Yeah) I'm on it", "I'm on it [Yeah]"],
+      ["Go (what?) now (hey)", "Go now [what? hey]"],
+      ["愛してる（愛してる）", "愛してる [愛してる]"],
+      ...["(Pop it, pop it)", "(Ooh) (yeah)", "(Ooh), (yeah)", "(be)cause of the word(s)", "運命(さだめ)の人", "Hey now (x2)", "Oh (no closing", "no opening) here", "plain"].map((t) => [t, t]),
+    ];
+    is(show(cases.map((c) => c[0])).join("\n"), cases.map((c) => c[1]).join("\n"));
+    is(document.querySelectorAll(".ly-bg").length, 5, "small lines drawn");
+    // Word by word: every word keeps its own time, split syllables stay joined.
+    const w = (x, t, j) => ({ x, t, e: t + 0.4, ...(j ? { j: true } : {}) });
+    const words = [w("Pop", 10), w("it", 10.5), w("(Pop", 11), w("it,", 11.5), w("ba", 12, true), w("by),", 12.5), w("now", 13)];
+    const data = { source: "Test", timing: "word", lines: [{ t: 10, e: 13.4, text: "Pop it (Pop it, baby), now", words }] };
+    T.component.setLyrics(data);
+    T.component.setLyrics(data);  // drawn again (a setting changed): nothing is split twice
+    const line = data.lines[0];
+    is(line.words.map((x) => x.x + "@" + x.t).join(" "), "Pop@10 it,@10.5 now@13", "main words");
+    is(line.bg.words.map((x) => x.x + "@" + x.t + (x.j ? "+" : "")).join(" "), "Pop@11 it,@11.5 ba@12+ by@12.5", "adlib words");
+    is(`${line.text}|${line.bg.text}|${line.bg.t}|${line.bg.e}`, "Pop it, now|Pop it, baby|11|12.9");
+    is(line.full, "Pop it (Pop it, baby), now", "what Apple calls the line");
+  });
+  await test("an adlib at the end of a line stays until it has been sung", async () => {
+    const w = (x, t, e) => ({ x, t, e });
+    media("Song End", "X", 11, 200, "Paused");
+    await until("the song", () => T.component.LYR.key);
+    await new Promise((r) => setTimeout(r, 300));
+    T.component.setLyrics({ source: "Test", timing: "word", lines: [
+      { t: 10, e: 13, text: "Pop it (pop it)", words: [w("Pop", 10, 11), w("it", 11, 12), w("(pop", 12, 12.5), w("it)", 12.5, 13)] },
+      { t: 13, e: 16, text: "next one", words: [w("next", 13, 14), w("one", 14, 16)] }, { t: 16, e: 18, text: "last", words: [w("last", 16, 18)] }] });
+    const line = (n) => [...document.querySelectorAll(".ly-line:not(.dots)")][n].classList;
+    const at = async (pos) => { media("Song End", "X", pos, 200, "Paused"); await new Promise((r) => setTimeout(r, 250)); };
+    await at(12.3);
+    is(line(0).contains("bg-show"), true, "shown while sung");
+    await at(12.92);
+    await until("the next line lit up", () => line(1).contains("on"), 3000);
+    is(line(0).contains("bg-show") && line(0).contains("bg-open"), true, "still there in its last moment");
+    await at(13.1);
+    await until("folded away once over", () => !line(0).contains("bg-show") && !line(0).contains("bg-open"), 3000);
+  });
+  part = 3;
   await test("Japanese and Mandarin get a reading, Cantonese does not get pinyin", async () => {
     const play = async (title, words, lang) => {
       T.sites = { "lrc.red": lrcRed([{ title, artist: "X", duration: 200, ttml: ttml(words, lang) }]) };
@@ -231,8 +308,30 @@
     for (let i = 0; i < 40; i++) { r = await get("Song R", "X", "", 200); if (r.aligned) break; await new Promise((f) => setTimeout(f, 100)); }
     is(r.timing, "word", "timing");
     if (Math.abs(r.lines[1].t - 16) > 0.11 || Math.abs(r.lines[1].words[0].t - r.lines[1].t) > 0.001) throw new Error(JSON.stringify(r.lines[1]));
+    is(r.appleLines?.map((l) => l.t).join(), starts.join(), "Apple's starts beside them");
     const again = await get("Song R", "X", "", 200);
     is(again.lines[1].t, r.lines[1].t, "not moved twice");
+  });
+  part = 2;
+  await test("Apple's late lines are moved earlier, only when every other timing says so", async () => {
+    const starts = [10, 16, 21, 29, 34, 41], words = ["one", "two", "three", "four", "five", "six"].map((w) => "late " + w);
+    const lines = starts.map((t, i) => `<p begin="${t}.0" end="${t + 3}.0">${words[i]}</p>`).join("");
+    const file = `<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="en"><body dur="3:20"><div>${lines}</div></body></tt>`;
+    const copy = (late, artist, duration = 200) => ({ artistName: artist, duration, syncedLyrics: starts.map((t, i) => `[00:${(t - late).toFixed(2).padStart(5, "0")}]${words[i]}`).join("\n") });
+    const play = async (title, copies) => {
+      T.reset();
+      T.sites["lrc.red"] = lrcRed([{ title, artist: "X", duration: 200, ttml: file }]);
+      T.sites["lrclib.net"] = lrclib(copies.map((c) => ({ trackName: title, ...c })));
+      const r = await get(title, "X", "", 200);
+      is(r.source, "Apple Music (lrc.red)", "source");
+      return r.lines[1].t;
+    };
+    is(await play("Late A", [copy(1, "someone else")]), 15, "one copy, singer written differently");
+    is(await play("Late B", [copy(1, "X"), copy(0.6, "Y")]), 15.4, "the smallest answer");
+    is(await play("Late C", [copy(1, "X"), copy(0, "Y")]), 16, "one copy agrees with Apple");
+    is(await play("Late D", [copy(1, "X", 206)]), 16, "another recording");
+    is(await play("Late E", [copy(-1, "X")]), 16, "Apple early");
+    is(await play("Late F", []), 16, "nothing to go by");
   });
   await test("Apple's lyrics saved during the first search show at once, with no \"no lyrics\" before", async () => {
     const slowly = (json) => async () => { await new Promise((r) => setTimeout(r, 800)); return { json }; };
@@ -277,5 +376,5 @@
     media("Song W", "X", 1, 200);
     await until("no lyrics", () => T.component.LYR.status === "none", 6000);
   });
-  await fetch("/results", { method: "POST", body: JSON.stringify(results) });
+  await fetch(`/results?part=${only}`, { method: "POST", body: JSON.stringify(results) });
 })();

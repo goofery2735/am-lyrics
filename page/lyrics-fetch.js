@@ -216,6 +216,35 @@ window.AmlLyricsFetch = (() => {
     for (let i = words.length - 1; i >= 0; i--) if (!words[i].x) words.splice(i, 1);
   }
 
+  // Some songs reach Apple as an .lrc text pasted in as plain words: "[02:24.66]..." with the
+  // time in front of every line, the singer's name on a line of its own ("楠：") and the
+  // credits on top. Returns the timed lines, or null for ordinary untimed lyrics.
+  function parseStamped(plain) {
+    const all = parseLrc(plain.join("\n"), 0);
+    if (all.length < 5 || all.length < plain.length * 0.6) return null;
+    // "[offset:500]" means every line comes half a second sooner.
+    const sooner = Number(/^\[offset:\s*([+-]?\d+)\]/im.exec(plain.join("\n"))?.[1] || 0) / 1000;
+    if (sooner) for (const line of all) { line.t = Math.max(0, round3(line.t - sooner)); line.e = Math.max(0, round3(line.e - sooner)); }
+    // The title, then "words: someone", "music: someone" and so on, before anyone sings.
+    const isCredit = (text) => /^[^:：]{1,12}[:：]\s*\S/u.test(text);
+    const top = isCredit(all[0].text) ? 0 : 1;
+    let first = top;
+    while (first < all.length && isCredit(all[first].text)) first++;
+    if (first - top >= 2) all.splice(0, first);
+    const label = (text) => /^([^\s:：]{1,8})[:：]$/u.exec(text)?.[1];
+    const together = /^(?:合|齐|齊|合唱|all|both|together)$/i;
+    const singers = [...new Set(all.map((l) => label(l.text)).filter((name) => name && !together.test(name)))];
+    const lines = [];
+    let side = 0;
+    for (const line of all) {
+      const name = label(line.text);
+      if (name) { side = singers.length > 1 && !together.test(name) ? singers.indexOf(name) % 2 : 0; continue; }
+      if (side) line.side = 1;
+      lines.push(line);
+    }
+    return lines.length ? lines : null;
+  }
+
   function parseTtml(ttml) {
     if (!ttml) return null;
     const doc = new DOMParser().parseFromString(ttml, "application/xml");
@@ -299,8 +328,10 @@ window.AmlLyricsFetch = (() => {
 
     if (!anyTimed) {
       if (!plain.length) return null;
-      dto.timing = TIMING.PLAIN;
-      dto.lines = plain.map((text) => ({ t: 0, e: 0, text }));
+      const stamped = parseStamped(plain);
+      dto.timing = stamped ? TIMING.LINE : TIMING.PLAIN;
+      dto.lines = stamped ?? plain.map((text) => ({ t: 0, e: 0, text }));
+      dto.duet = dto.lines.some((l) => l.side === 1);
     } else {
       dto.lines.sort((a, b) => a.t - b.t);
       dto.timing = anyWords ? TIMING.WORD : TIMING.LINE;
@@ -779,6 +810,23 @@ window.AmlLyricsFetch = (() => {
 
   // ------------------------------------------------------------------ LRCLIB (line by line)
 
+  // The timed lines of an .lrc text. The last one ends with the song.
+  function parseLrc(synced, duration) {
+    const lines = [];
+    for (const raw of synced.split(/\r?\n/)) {
+      // A repeated line can carry all its times at once: [00:10.00][01:20.00]text
+      const match = /^\s*((?:\[\d+:\d+(?:\.\d+)?\]\s*)+)(.*)$/.exec(raw);
+      if (!match) continue;
+      for (const [, minutes, secs] of match[1].matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g))
+        lines.push({ t: Number(minutes) * 60 + Number(secs), e: 0, text: match[2].trim() });
+    }
+    lines.sort((a, b) => a.t - b.t);
+    // A line lasts until the next one starts. Empty lines only mark a pause.
+    for (let i = 0; i < lines.length; i++)
+      lines[i].e = i + 1 < lines.length ? lines[i + 1].t : (duration > 0 ? duration : lines[i].t + 5);
+    return lines.filter((l) => l.text.length > 0);
+  }
+
   async function fromLrcLib(title, artist, album, duration, signal) {
     // A transcription in Latin letters of a Japanese, Korean or Chinese song is a different
     // thing from its lyrics; when both exist, the song's own script wins.
@@ -808,18 +856,7 @@ window.AmlLyricsFetch = (() => {
     const dto = { timing: TIMING.NONE, duet: false, local: false, source: "LRCLIB", lines: [] };
     const synced = str(pick, "syncedLyrics");
     if (synced) {
-      for (const raw of synced.split(/\r?\n/)) {
-        // A repeated line can carry all its times at once: [00:10.00][01:20.00]text
-        const match = /^\s*((?:\[\d+:\d+(?:\.\d+)?\]\s*)+)(.*)$/.exec(raw);
-        if (!match) continue;
-        for (const [, minutes, secs] of match[1].matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g))
-          dto.lines.push({ t: Number(minutes) * 60 + Number(secs), e: 0, text: match[2].trim() });
-      }
-      dto.lines.sort((a, b) => a.t - b.t);
-      // A line lasts until the next one starts. Empty lines only mark a pause.
-      for (let i = 0; i < dto.lines.length; i++)
-        dto.lines[i].e = i + 1 < dto.lines.length ? dto.lines[i + 1].t : (duration > 0 ? duration : dto.lines[i].t + 5);
-      dto.lines = dto.lines.filter((l) => l.text.length > 0);
+      dto.lines = parseLrc(synced, duration);
       if (dto.lines.length) {
         dto.timing = TIMING.LINE;
         return otherCut(title, duration, str(pick, "trackName") || title, num(pick, "duration")) ? untime(dto) : dto;
@@ -1209,10 +1246,64 @@ window.AmlLyricsFetch = (() => {
     const apple = await Promise.race([job, new Promise((resolve) => setTimeout(resolve, 1200, null))]);
     // Only a file that is surely this very recording, with times of its own.
     if (!apple || apple.local || (apple.timing !== TIMING.WORD && apple.timing !== TIMING.LINE)) return;
+    // When Apple starts each line, so the page can tell where the song is as Apple moves on.
+    lyrics.appleLines = apple.lines.filter((l) => l.text).map((l) => ({ t: l.t, text: l.text }));
     const by = lineOffset(lyrics.lines, apple.lines);
     if (!by) return;
     shiftLyrics(lyrics, by);
     log(`lyrics: '${title}' from ${lyrics.source}: moved ${by > 0 ? "+" : ""}${by.toFixed(2)}s to line up with Apple's lines`);
+  }
+
+  // ------------------------------------------------------------------ late Apple lines
+  //
+  // Apple's line by line files run late on some songs, all lines by about the same amount
+  // ("Hello Alone" by a second). LRCLIB holds copies timed by other people. When every copy of
+  // this recording says Apple is late, the lines are moved earlier by the smallest of their
+  // answers, so they never end up early. One copy that disagrees, and nothing is moved.
+  const LATE_MIN = 0.3, LATE_MAX = 2;
+  const lateAnswers = new Map();
+
+  async function measureLate(lines, title, artist, album, duration) {
+    const own = new Set(lines.map((l) => norm(l.text)).filter(Boolean));
+    const answers = new Map();
+    const ask = async (name, by) => {
+      const rows = await getJson(`https://lrclib.net/api/search?track_name=${q(name)}` + (by ? `&artist_name=${q(by)}` : ""), 10);
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const synced = str(row, "syncedLyrics"), length = num(row, "duration");
+        if (!synced || answers.has(synced) || !(Math.abs(length - duration) <= 1.5)) continue;
+        const copy = parseLrc(synced, duration);
+        // Singers are often written differently there, so the words show it is the same song.
+        const shared = new Set(copy.map((l) => norm(l.text)).filter((text) => own.has(text))).size;
+        if (shared < 4 || shared < own.size / 2) continue;
+        const by = lineOffset(lines, copy);
+        if (by !== null) answers.set(synced, by);
+      }
+    };
+    await Promise.all([ask(baseTitle(title), ""), ask(baseTitle(title), firstArtist(artist))]);
+    if (!answers.size && isLatinTitle(title) && lines.some((l) => !isLatinTitle(l.text)))
+      for (const name of await originalTitles(title, artist, album, duration)) await ask(name, "");
+    const all = [...answers.values()];
+    const least = all.length ? Math.max(...all) : 0;
+    return least <= -LATE_MIN && least >= -LATE_MAX ? { by: least, copies: all.length } : { by: 0, copies: all.length };
+  }
+
+  async function fixLateLines(lyrics, title, artist, album, duration) {
+    if (lyrics.timing !== TIMING.LINE || !/^Apple Music/.test(lyrics.source || "") || !(duration > 0)) return;
+    [artist, album] = splitAlbum(artist, album);
+    const key = [title, artist, album, Math.round(duration), lyrics.source].join("|");
+    if (!lateAnswers.has(key)) {
+      if (lateAnswers.size > 50) lateAnswers.clear();
+      lateAnswers.set(key, measureLate(structuredClone(lyrics.lines), title.trim(), artist.trim(), (album || "").trim(), duration).then((late) => {
+        if (late.by) log(`lyrics: '${title}' from ${lyrics.source}: Apple's lines run late, moved ${late.by.toFixed(2)}s (${late.copies} other timings agree)`);
+        return late;
+      }).catch(() => { lateAnswers.delete(key); return null; }));
+    }
+    // Not known in time: the page asks again a moment later.
+    const late = await Promise.race([lateAnswers.get(key), new Promise((resolve) => setTimeout(resolve, 1200, null))]);
+    if (!late?.by) return;
+    // Apple itself still starts its lines at its own times, which is what the clock goes by.
+    lyrics.appleLines ??= lyrics.lines.filter((l) => l.text).map((l) => ({ t: l.t, text: l.text }));
+    shiftLyrics(lyrics, late.by);
   }
 
   // What /api/lyrics answers in the Remote: the lyrics lined up with Apple's, plus Korean
@@ -1221,6 +1312,7 @@ window.AmlLyricsFetch = (() => {
     const query = [String(title || ""), String(artist || ""), String(album || ""), Number(duration) || 0];
     const lyrics = structuredClone(await getCore(...query));
     await alignWithApple(lyrics, ...query);
+    await fixLateLines(lyrics, ...query);
     addKoreanRomanisation(lyrics);
     timeUntimedRomanisation(lyrics);
     return lyrics;
